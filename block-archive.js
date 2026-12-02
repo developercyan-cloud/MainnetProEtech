@@ -84,10 +84,6 @@ export class BlockArchive {
         const record = JSON.parse(line);
         this.indexRecord(record);
       } catch (err) {
-        if (i === lines.length - 1) {
-          console.warn("BLOCK_ARCHIVE_INCOMPLETE_TAIL_IGNORED");
-          break;
-        }
         throw new Error(`Block archive is corrupt at line ${i + 1}: ${err.message}`);
       }
     }
