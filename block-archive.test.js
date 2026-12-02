@@ -1,0 +1,85 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { BlockArchive } from "./block-archive.js";
+
+const hash = n => "0x" + n.toString(16).padStart(64, "0");
+const hex = n => "0x" + n.toString(16);
+
+function fixtureRpc() {
+  const blocks = new Map();
+  const receipts = new Map();
+  let latest = 16;
+  const baseline = { number: hex(16), hash: hash(16), parentHash: hash(15), transactions: [] };
+  const tx = { hash: hash(100), from: "0x" + "1".repeat(40), to: "0x" + "2".repeat(40), blockHash: hash(17), blockNumber: hex(17) };
+  const block = { number: hex(17), hash: hash(17), parentHash: hash(16), transactions: [tx] };
+  const receipt = { transactionHash: tx.hash, blockHash: block.hash, blockNumber: block.number, status: "0x1", logs: [] };
+  blocks.set(16, baseline);
+  blocks.set(17, block);
+  receipts.set(tx.hash, receipt);
+  return {
+    setLatest(n) { latest = n; },
+    async rpc(method, params = []) {
+      if (method === "eth_blockNumber") return hex(latest);
+      if (method === "eth_getBlockByNumber") return blocks.get(Number(BigInt(params[0]))) || null;
+      if (method === "eth_getTransactionReceipt") return receipts.get(params[0].toLowerCase()) || null;
+      throw new Error("Unexpected RPC method: " + method);
+    },
+    tx, block, receipt
+  };
+}
+
+test("archives a newly mined block with full transaction and receipt, then reloads it", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-archive-"));
+  try {
+    const f = fixtureRpc();
+    const archive = new BlockArchive({ dataDir: dir, rpc: f.rpc });
+    await archive.pollOnce(); // establish fork-head baseline
+    f.setLatest(17);
+    await archive.pollOnce();
+    const status = archive.getStatus();
+    assert.equal(status.archivedBlocks, 1);
+    assert.equal(status.archivedTransactions, 1);
+    const reloaded = new BlockArchive({ dataDir: dir, rpc: f.rpc });
+    assert.equal(reloaded.getStatus().archivedBlocks, 1);
+    assert.equal(reloaded.getStatus().archivedTransactions, 1);
+    assert.equal(reloaded.recordsByNumber.get(17).receipts[0].transactionHash, f.tx.hash);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("refuses to continue if the active chain is behind archived history", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-archive-"));
+  try {
+    const f = fixtureRpc();
+    const archive = new BlockArchive({ dataDir: dir, rpc: f.rpc });
+    await archive.pollOnce();
+    f.setLatest(17);
+    await archive.pollOnce();
+    f.setLatest(16);
+    await assert.rejects(() => archive.pollOnce(), /ACTIVE_CHAIN_BEHIND_ARCHIVE/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("refuses to archive a block with a missing receipt", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-archive-"));
+  try {
+    const f = fixtureRpc();
+    const brokenRpc = async (method, params) => {
+      if (method === "eth_getTransactionReceipt") return null;
+      return f.rpc(method, params);
+    };
+    const archive = new BlockArchive({ dataDir: dir, rpc: brokenRpc });
+    await archive.pollOnce();
+    f.setLatest(17);
+    await assert.rejects(() => archive.pollOnce(), /Receipt missing or mismatched/);
+    assert.equal(archive.getStatus().archivedBlocks, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
