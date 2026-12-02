@@ -119,7 +119,9 @@ export class BlockArchive {
     const block = await this.rpc("eth_getBlockByNumber", ["0x" + number.toString(16), true]);
     if (!block || !Array.isArray(block.transactions)) throw new Error(`Block ${number} unavailable or incomplete`);
     const previous = this.recordsByNumber.get(number - 1);
-    if (previous && block.parentHash?.toLowerCase() !== previous.block.hash.toLowerCase()) {
+    const expectedParentHash = previous?.block.hash ||
+      (number === this.baselineNumber + 1 ? this.baselineHash : null);
+    if (expectedParentHash && block.parentHash?.toLowerCase() !== expectedParentHash.toLowerCase()) {
       throw new Error(`BLOCK_PARENT_MISMATCH at block ${number}; refusing to archive a discontinuous chain`);
     }
     const receipts = [];
