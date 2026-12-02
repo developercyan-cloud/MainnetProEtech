@@ -237,29 +237,55 @@ async function handlePublicRpcItem(item) {
     if (item.method === "eth_getLogs" && blockArchive) {
       const filter = { ...(item.params?.[0] || {}) };
       const archived = blockArchive.getArchivedRpcResult(item.method, [filter]);
-      let liveFilter = filter;
       const archiveEnd = blockArchive.lastArchivedNumber;
+      const baseline = blockArchive.baselineNumber;
       const toNumber = value => {
         if (value === undefined || value === null || value === "latest" || value === "pending") return null;
         if (value === "earliest") return 0;
         try { return Number(BigInt(value)); } catch { return null; }
       };
-      if (filter.blockHash && blockArchive.recordsByHash.has(String(filter.blockHash).toLowerCase())) {
-        liveFilter = null;
-      } else if (archiveEnd !== null) {
-        const from = toNumber(filter.fromBlock ?? "0x0");
-        const to = toNumber(filter.toBlock);
-        if (from !== null && from <= archiveEnd) {
-          if (to !== null && to <= archiveEnd) {
-            liveFilter = null;
-          } else {
-            liveFilter = { ...filter, fromBlock: "0x" + (archiveEnd + 1).toString(16) };
-          }
+      const liveResults = [];
+      const runLiveRange = async (from, to) => {
+        if (from !== null && to !== null && to < from) return;
+        const range = { ...filter };
+        delete range.blockHash;
+        if (from !== null) range.fromBlock = "0x" + from.toString(16);
+        if (to !== null) range.toBlock = "0x" + to.toString(16);
+        const logs = await rpc(item.method, [range]);
+        if (Array.isArray(logs)) liveResults.push(...logs);
+      };
+
+      if (filter.blockHash) {
+        if (!blockArchive.recordsByHash.has(String(filter.blockHash).toLowerCase())) {
+          await runLiveRange(null, null);
         }
+      } else if (archiveEnd !== null && baseline !== null) {
+        const requestedFrom = toNumber(filter.fromBlock ?? "0x0") ?? 0;
+        const requestedTo = toNumber(filter.toBlock);
+        // The archive starts AFTER the baseline. Preserve upstream fork logs
+        // before the baseline, use the durable archive for locally mined blocks,
+        // and query Anvil only for the unarchived live tail.
+        if (requestedFrom <= baseline) {
+          await runLiveRange(requestedFrom, Math.min(requestedTo ?? baseline, baseline));
+        }
+        const archiveFrom = Math.max(requestedFrom, baseline + 1);
+        const archiveTo = Math.min(requestedTo ?? archiveEnd, archiveEnd);
+        const archivedRange = archiveFrom <= archiveTo
+          ? blockArchive.getArchivedRpcResult(item.method, [{
+              ...filter,
+              fromBlock: "0x" + archiveFrom.toString(16),
+              toBlock: "0x" + archiveTo.toString(16)
+            }]).result || []
+          : [];
+        if (requestedTo === null || requestedTo > archiveEnd) {
+          await runLiveRange(Math.max(requestedFrom, archiveEnd + 1), requestedTo);
+        }
+        archived.result = archivedRange;
+      } else {
+        await runLiveRange(null, null);
       }
-      const live = liveFilter ? await rpc(item.method, [liveFilter]) : [];
       const merged = new Map();
-      for (const log of [...(archived.result || []), ...(live || [])]) {
+      for (const log of [...(archived.result || []), ...liveResults]) {
         const key = `${String(log.blockHash || "").toLowerCase()}:${String(log.logIndex || "").toLowerCase()}`;
         merged.set(key, log);
       }
