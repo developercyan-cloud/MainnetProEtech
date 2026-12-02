@@ -13,7 +13,8 @@ export async function processRpcBatch(items, handler) {
   }
   const results = [];
   for (const item of items) {
-    results.push(await handler(item));
+    const response = await handler(item);
+    if (response !== null && response !== undefined) results.push(response);
   }
   return results;
 }
