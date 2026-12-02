@@ -54,7 +54,7 @@ export class BlockArchive {
     };
     const fd = fs.openSync(tmp, "w", 0o600);
     try {
-      fs.writeFileSync(fd, JSON.stringify(meta) + "\\n");
+      fs.writeFileSync(fd, JSON.stringify(meta) + "\n");
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
@@ -67,14 +67,14 @@ export class BlockArchive {
     const raw = fs.readFileSync(this.file, "utf8");
     // Remove an incomplete final write before accepting future appends. Merely
     // ignoring it would turn it into a corrupt middle line on the next append.
-    if (raw.length && !raw.endsWith("\\n")) {
-      const lastNewline = raw.lastIndexOf("\\n");
+    if (raw.length && !raw.endsWith("\n")) {
+      const lastNewline = raw.lastIndexOf("\n");
       const validLength = lastNewline < 0 ? 0 : lastNewline + 1;
       fs.truncateSync(this.file, Buffer.byteLength(raw.slice(0, validLength), "utf8"));
       console.warn("BLOCK_ARCHIVE_INCOMPLETE_TAIL_TRUNCATED");
     }
     const cleanRaw = fs.readFileSync(this.file, "utf8");
-    const lines = cleanRaw.split("\\n");
+    const lines = cleanRaw.split("\n");
     // Ignore a torn final line; never discard earlier complete records.
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
