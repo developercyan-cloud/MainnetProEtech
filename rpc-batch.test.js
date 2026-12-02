@@ -31,3 +31,20 @@ test("rejects batches above the protective total request limit", async () => {
   const items = Array.from({ length: MAX_RPC_BATCH_ITEMS + 1 }, () => ({}));
   await assert.rejects(() => processRpcBatch(items, async item => item), /maximum/);
 });
+
+
+test("omits notification responses from a JSON-RPC batch", async () => {
+  const results = await processRpcBatch([
+    { jsonrpc: "2.0", method: "eth_chainId" },
+    { jsonrpc: "2.0", id: 2, method: "eth_chainId" }
+  ], async item => item.id === undefined ? null : ({ jsonrpc: "2.0", id: item.id, result: "0x1" }));
+  assert.deepEqual(results, [{ jsonrpc: "2.0", id: 2, result: "0x1" }]);
+});
+
+test("returns an empty response list when every batch item is a notification", async () => {
+  const results = await processRpcBatch([
+    { jsonrpc: "2.0", method: "eth_chainId" },
+    { jsonrpc: "2.0", method: "net_version" }
+  ], async () => null);
+  assert.deepEqual(results, []);
+});
