@@ -229,7 +229,8 @@ app.post("/rpc", publicLimiter, async (req, res) => {
 async function handlePublicRpcItem(item) {
   if (!validRpcPayload(item)) return rpcError(item?.id, -32600, "Invalid JSON-RPC request");
   if (!PUBLIC_METHODS.has(item.method)) {
-    return rpcError(item.id, -32601, "Method is not available through the public RPC gateway");
+    return item.id === undefined ? null :
+      rpcError(item.id, -32601, "Method is not available through the public RPC gateway");
   }
   try {
     let result;
