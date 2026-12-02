@@ -261,7 +261,9 @@ async function handlePublicRpcItem(item) {
           if (Array.isArray(logs)) liveResults.push(...logs);
         }
       } else if (archiveEnd !== null && baseline !== null) {
-        const requestedFrom = toNumber(filter.fromBlock ?? "0x0") ?? 0;
+        const requestedFrom = filter.fromBlock === undefined
+          ? 0
+          : (toNumber(filter.fromBlock) ?? (filter.fromBlock === "latest" ? archiveEnd : archiveEnd + 1));
         const requestedTo = toNumber(filter.toBlock);
         // The archive starts AFTER the baseline. Preserve upstream fork logs
         // before the baseline, use the durable archive for locally mined blocks,
