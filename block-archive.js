@@ -72,16 +72,23 @@ export class BlockArchive {
   async saveBlock(number) {
     const block = await this.rpc("eth_getBlockByNumber", ["0x" + number.toString(16), true]);
     if (!block || !Array.isArray(block.transactions)) throw new Error(`Block ${number} unavailable or incomplete`);
+    const previous = this.recordsByNumber.get(number - 1);
+    if (previous && block.parentHash?.toLowerCase() !== previous.block.hash.toLowerCase()) {
+      throw new Error(`BLOCK_PARENT_MISMATCH at block ${number}; refusing to archive a discontinuous chain`);
+    }
     const receipts = [];
     for (const tx of block.transactions) {
       const hash = typeof tx === "string" ? tx : tx?.hash;
       if (!hash) throw new Error(`Block ${number} contains a transaction without a hash`);
       const receipt = await this.rpc("eth_getTransactionReceipt", [hash]);
-      if (!receipt || receipt.blockHash?.toLowerCase() !== block.hash.toLowerCase()) {
+      if (!receipt || receipt.blockHash?.toLowerCase() !== block.hash.toLowerCase() ||
+          receipt.blockNumber?.toLowerCase() !== block.number.toLowerCase() ||
+          receipt.transactionHash?.toLowerCase() !== hash.toLowerCase()) {
         throw new Error(`Receipt missing or mismatched for transaction ${hash}`);
       }
       receipts.push(receipt);
     }
+    if (receipts.length !== block.transactions.length) throw new Error(`Receipt count mismatch at block ${number}`);
     const record = { version: 1, archivedAt: new Date().toISOString(), block, receipts };
     const line = JSON.stringify(record) + "\n";
     const fd = fs.openSync(this.file, "a", 0o600);
