@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { BlockArchive } from "./block-archive.js";
 
 const PORT = Number(process.env.PORT || 3000);
 const ANVIL_HOST = process.env.ANVIL_HOST || "127.0.0.1";
@@ -72,6 +73,7 @@ function httpError(status, code, message, details = {}) {
 loadTransferAudit();
 
 let anvil;
+let blockArchive;
 let shuttingDown = false;
 let transferInProgress = false;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -191,7 +193,8 @@ app.get("/health", async (_req, res) => {
       chainId: Number.parseInt(chainId, 16),
       blockNumber: Number.parseInt(blockNumber, 16),
       stateFileConfigured: STATE_FILE,
-      forkConfigured: Boolean(FORK_URL)
+      forkConfigured: Boolean(FORK_URL),
+      blockArchive: blockArchive?.getStatus() || { ready: false }
     });
   } catch {
     res.status(503).json({ ok: false, error: "Anvil RPC unavailable" });
@@ -603,6 +606,8 @@ let server;
 async function main() {
   startAnvil();
   await waitForAnvil();
+  blockArchive = new BlockArchive({ dataDir: DATA_DIR, rpc, pollMs: Number(process.env.BLOCK_ARCHIVE_POLL_MS || 1000) });
+  blockArchive.start();
   server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`RPC gateway listening on ${PORT}; Anvil is private on ${ANVIL_HOST}:${ANVIL_PORT}`);
     console.log(`Chain ID ${CHAIN_ID}; state file ${STATE_FILE}`);
@@ -611,7 +616,8 @@ async function main() {
 async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.log(`Received ${signal}; saving a manual Anvil snapshot...`);
+  console.log(`Received ${signal}; stopping block archive and saving a manual Anvil snapshot...`);
+  if (blockArchive) blockArchive.stop();
   try {
     const state = await rpc("anvil_dumpState");
     const tmp = `${MANUAL_SNAPSHOT_FILE}.tmp`;
