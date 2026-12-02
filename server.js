@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { BlockArchive } from "./block-archive.js";
+import { processRpcBatch, MAX_RPC_BATCH_ITEMS } from "./rpc-batch.js";
 
 const PORT = Number(process.env.PORT || 3000);
 const ANVIL_HOST = process.env.ANVIL_HOST || "127.0.0.1";
@@ -205,12 +206,17 @@ app.get("/health", async (_req, res) => {
 app.post("/rpc", publicLimiter, async (req, res) => {
   const payload = req.body;
   if (Array.isArray(payload)) {
-    if (payload.length > 20) return res.status(400).json(rpcError(null, -32600, "Batch too large"));
-    const results = [];
-    for (const item of payload) {
-      results.push(await handlePublicRpcItem(item));
+    if (payload.length > MAX_RPC_BATCH_ITEMS) {
+      return res.status(400).json(rpcError(null, -32600,
+        `Batch too large; maximum is ${MAX_RPC_BATCH_ITEMS} requests`));
     }
-    return res.json(results);
+    try {
+      const results = await processRpcBatch(payload, handlePublicRpcItem);
+      return res.json(results);
+    } catch (err) {
+      console.error("RPC_BATCH_PROCESSING_ERROR:", err.message);
+      return res.status(500).json(rpcError(null, -32603, "Batch processing failed"));
+    }
   }
   const result = await handlePublicRpcItem(payload);
   res.json(result);
