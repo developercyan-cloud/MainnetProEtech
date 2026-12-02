@@ -15,7 +15,8 @@ function fixtureRpc() {
   const baseline = { number: hex(16), hash: hash(16), parentHash: hash(15), transactions: [] };
   const tx = { hash: hash(100), from: "0x" + "1".repeat(40), to: "0x" + "2".repeat(40), blockHash: hash(17), blockNumber: hex(17) };
   const block = { number: hex(17), hash: hash(17), parentHash: hash(16), transactions: [tx] };
-  const receipt = { transactionHash: tx.hash, blockHash: block.hash, blockNumber: block.number, status: "0x1", logs: [] };
+  const log = { address: "0x" + "3".repeat(40), topics: ["0x" + "4".repeat(64)], data: "0x01", blockNumber: block.number, blockHash: block.hash, transactionHash: tx.hash, transactionIndex: "0x0", logIndex: "0x0", removed: false };
+  const receipt = { transactionHash: tx.hash, blockHash: block.hash, blockNumber: block.number, status: "0x1", logs: [log] };
   blocks.set(16, baseline);
   blocks.set(17, block);
   receipts.set(tx.hash, receipt);
@@ -98,6 +99,39 @@ test("refuses to archive a block with a missing receipt", async () => {
     f.setLatest(17);
     await assert.rejects(() => archive.pollOnce(), /Receipt missing or mismatched/);
     assert.equal(archive.getStatus().archivedBlocks, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("serves archived blocks, transactions, receipts and logs through RPC fallback", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-archive-"));
+  try {
+    const f = fixtureRpc();
+    const archive = new BlockArchive({ dataDir: dir, rpc: f.rpc });
+    await archive.pollOnce();
+    f.setLatest(17);
+    await archive.pollOnce();
+
+    const block = archive.getArchivedRpcResult("eth_getBlockByNumber", ["0x11", false]);
+    assert.equal(block.handled, true);
+    assert.deepEqual(block.result.transactions, [f.tx.hash]);
+
+    const fullBlock = archive.getArchivedRpcResult("eth_getBlockByHash", [f.block.hash, true]);
+    assert.equal(fullBlock.result.transactions[0].hash, f.tx.hash);
+
+    const tx = archive.getArchivedRpcResult("eth_getTransactionByHash", [f.tx.hash]);
+    assert.equal(tx.result.hash, f.tx.hash);
+
+    const receipt = archive.getArchivedRpcResult("eth_getTransactionReceipt", [f.tx.hash]);
+    assert.equal(receipt.result.blockHash, f.block.hash);
+
+    const logs = archive.getArchivedRpcResult("eth_getLogs", [{
+      fromBlock: "0x11", toBlock: "latest", topics: ["0x" + "4".repeat(64)]
+    }]);
+    assert.equal(logs.result.length, 1);
+    assert.equal(logs.result[0].transactionHash, f.tx.hash);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
