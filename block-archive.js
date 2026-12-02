@@ -105,7 +105,17 @@ export class BlockArchive {
       return;
     }
     const cursor = this.lastArchivedNumber ?? this.baselineNumber;
-    if (cursor === null || latest <= cursor) return;
+    if (cursor === null) return;
+    if (this.lastArchivedNumber !== null && latest >= cursor) {
+      const activeTip = await this.rpc("eth_getBlockByNumber", ["0x" + cursor.toString(16), false]);
+      if (!activeTip || activeTip.hash?.toLowerCase() !== this.lastArchivedHash?.toLowerCase()) {
+        throw new Error(`CHAIN_DIVERGENCE at archived block ${cursor}; refusing to append a different history`);
+      }
+    }
+    if (latest < cursor) {
+      throw new Error(`ACTIVE_CHAIN_BEHIND_ARCHIVE active=${latest} archived=${cursor}; refusing to overwrite archived history`);
+    }
+    if (latest <= cursor) return;
     for (let number = cursor + 1; number <= latest; number++) {
       await this.saveBlock(number);
       console.log(`BLOCK_ARCHIVED number=${number} hash=${this.recordsByNumber.get(number).block.hash}`);
