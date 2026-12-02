@@ -86,6 +86,7 @@ function startAnvil() {
     "--port", String(ANVIL_PORT),
     "--state", STATE_FILE,
     "--state-interval", "1",
+    "--preserve-historical-states",
     "--silent"
   ];
   anvil = spawn("anvil", args, { stdio: ["ignore", "inherit", "inherit"] });
