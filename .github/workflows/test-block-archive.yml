@@ -1,6 +1,7 @@
 name: Block archive tests
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - fix/durable-block-history
