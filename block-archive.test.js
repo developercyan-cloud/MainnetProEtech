@@ -17,8 +17,10 @@ function fixtureRpc() {
   const block = { number: hex(17), hash: hash(17), parentHash: hash(16), transactions: [tx] };
   const log = { address: "0x" + "3".repeat(40), topics: ["0x" + "4".repeat(64)], data: "0x01", blockNumber: block.number, blockHash: block.hash, transactionHash: tx.hash, transactionIndex: "0x0", logIndex: "0x0", removed: false };
   const receipt = { transactionHash: tx.hash, blockHash: block.hash, blockNumber: block.number, status: "0x1", logs: [log] };
+  const emptyBlock = { number: hex(18), hash: hash(18), parentHash: hash(17), transactions: [] };
   blocks.set(16, baseline);
   blocks.set(17, block);
+  blocks.set(18, emptyBlock);
   receipts.set(tx.hash, receipt);
   return {
     setLatest(n) { latest = n; },
@@ -132,6 +134,37 @@ test("serves archived blocks, transactions, receipts and logs through RPC fallba
     }]);
     assert.equal(logs.result.length, 1);
     assert.equal(logs.result[0].transactionHash, f.tx.hash);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("treats latest and pending tags correctly in archived log queries", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-archive-"));
+  try {
+    const f = fixtureRpc();
+    const archive = new BlockArchive({ dataDir: dir, rpc: f.rpc });
+    await archive.pollOnce();
+    f.setLatest(17);
+    await archive.pollOnce();
+    f.setLatest(18);
+    await archive.pollOnce();
+
+    const latest = archive.getArchivedRpcResult("eth_getLogs", [{
+      fromBlock: "latest", toBlock: "latest"
+    }]);
+    assert.deepEqual(latest.result, []);
+
+    const pending = archive.getArchivedRpcResult("eth_getLogs", [{
+      fromBlock: "pending", toBlock: "latest"
+    }]);
+    assert.deepEqual(pending.result, []);
+
+    const fullRange = archive.getArchivedRpcResult("eth_getLogs", [{
+      fromBlock: "0x11", toBlock: "latest"
+    }]);
+    assert.equal(fullRange.result.length, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
