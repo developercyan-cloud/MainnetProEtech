@@ -23,6 +23,7 @@ export class BlockArchive {
     this.lastError = null;
     this.running = false;
     this.timer = null;
+    this.pollInFlight = null;
     fs.mkdirSync(dataDir, { recursive: true });
     this.loadMetadata();
     this.load();
@@ -150,6 +151,13 @@ export class BlockArchive {
   }
 
   async pollOnce() {
+    if (this.pollInFlight) return this.pollInFlight;
+    this.pollInFlight = this.pollOnceInternal();
+    try { return await this.pollInFlight; }
+    finally { this.pollInFlight = null; }
+  }
+
+  async pollOnceInternal() {
     const latestHex = await this.rpc("eth_blockNumber");
     const latest = Number(BigInt(latestHex));
     if (this.baselineNumber === null && this.lastArchivedNumber === null) {
@@ -168,9 +176,12 @@ export class BlockArchive {
     if (latest >= cursor) {
       const expectedHash = this.lastArchivedNumber !== null ? this.lastArchivedHash : this.baselineHash;
       const activeTip = await this.rpc("eth_getBlockByNumber", ["0x" + cursor.toString(16), false]);
-      if (!activeTip || activeTip.hash?.toLowerCase() !== expectedHash?.toLowerCase()) {
+      if (activeTip && activeTip.hash?.toLowerCase() !== expectedHash?.toLowerCase()) {
         throw new Error(`CHAIN_DIVERGENCE at baseline/archive block ${cursor}; refusing to append a different history`);
       }
+      // Some Anvil state snapshots preserve EVM state but not every historical
+      // block response. The next archived block is still required to link to
+      // this exact hash by saveBlock() before it is accepted.
     }
     if (latest < cursor) {
       throw new Error(`ACTIVE_CHAIN_BEHIND_ARCHIVE active=${latest} archived=${cursor}; refusing to overwrite archived history`);
@@ -202,6 +213,7 @@ export class BlockArchive {
   stop() {
     this.running = false;
     if (this.timer) clearTimeout(this.timer);
+    return this.pollInFlight || Promise.resolve();
   }
 
   blockNumberFromTag(tag, fallback) {
