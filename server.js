@@ -206,12 +206,16 @@ app.get("/health", async (_req, res) => {
 app.post("/rpc", publicLimiter, async (req, res) => {
   const payload = req.body;
   if (Array.isArray(payload)) {
+    if (payload.length === 0) {
+      return res.status(400).json(rpcError(null, -32600, "An empty JSON-RPC batch is invalid"));
+    }
     if (payload.length > MAX_RPC_BATCH_ITEMS) {
       return res.status(400).json(rpcError(null, -32600,
         `Batch too large; maximum is ${MAX_RPC_BATCH_ITEMS} requests`));
     }
     try {
       const results = await processRpcBatch(payload, handlePublicRpcItem);
+      if (results.length === 0) return res.status(204).end();
       return res.json(results);
     } catch (err) {
       console.error("RPC_BATCH_PROCESSING_ERROR:", err.message);
@@ -267,9 +271,9 @@ async function handlePublicRpcItem(item) {
       const archived = blockArchive?.getArchivedRpcResult(item.method, item.params || []);
       result = archived?.handled ? archived.result : await rpc(item.method, item.params || []);
     }
-    return { jsonrpc: "2.0", id: item.id ?? null, result };
+    return item.id === undefined ? null : { jsonrpc: "2.0", id: item.id, result };
   } catch (err) {
-    return rpcError(item.id, -32000, String(err.message || "RPC request failed").slice(0, 300));
+    return item.id === undefined ? null : rpcError(item.id, -32000, String(err.message || "RPC request failed").slice(0, 300));
   }
 }
 
