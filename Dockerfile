@@ -13,6 +13,7 @@ COPY package.json package-lock.json* ./
 RUN npm install --omit=dev
 
 COPY server.js ./server.js
+COPY block-archive.js ./block-archive.js
 COPY README.md ./README.md
 
 ENV NODE_ENV=production
