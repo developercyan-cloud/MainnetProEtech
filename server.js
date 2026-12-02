@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { BlockArchive } from "./block-archive.js";
 
 const PORT = Number(process.env.PORT || 3000);
 const ANVIL_HOST = process.env.ANVIL_HOST || "127.0.0.1";
@@ -72,6 +73,7 @@ function httpError(status, code, message, details = {}) {
 loadTransferAudit();
 
 let anvil;
+let blockArchive;
 let shuttingDown = false;
 let transferInProgress = false;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -84,6 +86,7 @@ function startAnvil() {
     "--port", String(ANVIL_PORT),
     "--state", STATE_FILE,
     "--state-interval", "1",
+    "--preserve-historical-states",
     "--silent"
   ];
   anvil = spawn("anvil", args, { stdio: ["ignore", "inherit", "inherit"] });
@@ -191,7 +194,8 @@ app.get("/health", async (_req, res) => {
       chainId: Number.parseInt(chainId, 16),
       blockNumber: Number.parseInt(blockNumber, 16),
       stateFileConfigured: STATE_FILE,
-      forkConfigured: Boolean(FORK_URL)
+      forkConfigured: Boolean(FORK_URL),
+      blockArchive: blockArchive?.getStatus() || { ready: false }
     });
   } catch {
     res.status(503).json({ ok: false, error: "Anvil RPC unavailable" });
@@ -218,7 +222,45 @@ async function handlePublicRpcItem(item) {
     return rpcError(item.id, -32601, "Method is not available through the public RPC gateway");
   }
   try {
-    const result = await rpc(item.method, item.params || []);
+    let result;
+    if (item.method === "eth_getLogs" && blockArchive) {
+      const filter = { ...(item.params?.[0] || {}) };
+      const archived = blockArchive.getArchivedRpcResult(item.method, [filter]);
+      let liveFilter = filter;
+      const archiveEnd = blockArchive.lastArchivedNumber;
+      const toNumber = value => {
+        if (value === undefined || value === null || value === "latest" || value === "pending") return null;
+        if (value === "earliest") return 0;
+        try { return Number(BigInt(value)); } catch { return null; }
+      };
+      if (filter.blockHash && blockArchive.recordsByHash.has(String(filter.blockHash).toLowerCase())) {
+        liveFilter = null;
+      } else if (archiveEnd !== null) {
+        const from = toNumber(filter.fromBlock ?? "0x0");
+        const to = toNumber(filter.toBlock);
+        if (from !== null && from <= archiveEnd) {
+          if (to !== null && to <= archiveEnd) {
+            liveFilter = null;
+          } else {
+            liveFilter = { ...filter, fromBlock: "0x" + (archiveEnd + 1).toString(16) };
+          }
+        }
+      }
+      const live = liveFilter ? await rpc(item.method, [liveFilter]) : [];
+      const merged = new Map();
+      for (const log of [...(archived.result || []), ...(live || [])]) {
+        const key = `${String(log.blockHash || "").toLowerCase()}:${String(log.logIndex || "").toLowerCase()}`;
+        merged.set(key, log);
+      }
+      result = [...merged.values()].sort((a, b) =>
+        Number(BigInt(a.blockNumber)) - Number(BigInt(b.blockNumber)) ||
+        Number(BigInt(a.transactionIndex)) - Number(BigInt(b.transactionIndex)) ||
+        Number(BigInt(a.logIndex)) - Number(BigInt(b.logIndex))
+      );
+    } else {
+      const archived = blockArchive?.getArchivedRpcResult(item.method, item.params || []);
+      result = archived?.handled ? archived.result : await rpc(item.method, item.params || []);
+    }
     return { jsonrpc: "2.0", id: item.id ?? null, result };
   } catch (err) {
     return rpcError(item.id, -32000, String(err.message || "RPC request failed").slice(0, 300));
@@ -603,6 +645,11 @@ let server;
 async function main() {
   startAnvil();
   await waitForAnvil();
+  blockArchive = new BlockArchive({ dataDir: DATA_DIR, rpc, pollMs: Number(process.env.BLOCK_ARCHIVE_POLL_MS || 1000) });
+  // Establish the baseline or catch up any blocks mined since the last poll
+  // before exposing RPC to Blockscout or wallets.
+  await blockArchive.pollOnce();
+  blockArchive.start();
   server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`RPC gateway listening on ${PORT}; Anvil is private on ${ANVIL_HOST}:${ANVIL_PORT}`);
     console.log(`Chain ID ${CHAIN_ID}; state file ${STATE_FILE}`);
@@ -611,7 +658,12 @@ async function main() {
 async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.log(`Received ${signal}; saving a manual Anvil snapshot...`);
+  console.log(`Received ${signal}; stopping block archive and saving a manual Anvil snapshot...`);
+  if (blockArchive) {
+    await blockArchive.stop();
+    try { await blockArchive.pollOnce(); }
+    catch (e) { console.error("BLOCK_ARCHIVE_FINAL_FLUSH_FAILED:", e.message); }
+  }
   try {
     const state = await rpc("anvil_dumpState");
     const tmp = `${MANUAL_SNAPSHOT_FILE}.tmp`;

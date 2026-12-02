@@ -5,7 +5,8 @@
   "description": "Isolated Anvil Ethereum fork and secure allowlisted JSON-RPC gateway for ProEshop testing",
   "type": "module",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test"
   },
   "dependencies": {
     "ethers": "^6.15.0",
