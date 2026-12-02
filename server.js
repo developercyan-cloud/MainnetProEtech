@@ -257,7 +257,8 @@ async function handlePublicRpcItem(item) {
 
       if (filter.blockHash) {
         if (!blockArchive.recordsByHash.has(String(filter.blockHash).toLowerCase())) {
-          await runLiveRange(null, null);
+          const logs = await rpc(item.method, [filter]);
+          if (Array.isArray(logs)) liveResults.push(...logs);
         }
       } else if (archiveEnd !== null && baseline !== null) {
         const requestedFrom = toNumber(filter.fromBlock ?? "0x0") ?? 0;
