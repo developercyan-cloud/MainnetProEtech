@@ -9,6 +9,7 @@ import path from "node:path";
 export class BlockArchive {
   constructor({ dataDir, rpc, pollMs = 1000 }) {
     this.file = path.join(dataDir, "anvil-block-archive.jsonl");
+    this.metaFile = path.join(dataDir, "anvil-block-archive.meta.json");
     this.rpc = rpc;
     this.pollMs = pollMs;
     this.recordsByNumber = new Map();
@@ -18,17 +19,62 @@ export class BlockArchive {
     this.lastArchivedNumber = null;
     this.lastArchivedHash = null;
     this.baselineNumber = null;
+    this.baselineHash = null;
     this.lastError = null;
     this.running = false;
     this.timer = null;
     fs.mkdirSync(dataDir, { recursive: true });
+    this.loadMetadata();
     this.load();
+  }
+
+  loadMetadata() {
+    if (!fs.existsSync(this.metaFile)) return;
+    try {
+      const meta = JSON.parse(fs.readFileSync(this.metaFile, "utf8"));
+      if (meta?.version === 1 && Number.isSafeInteger(meta.baselineNumber) &&
+          /^0x[0-9a-f]{64}$/i.test(meta.baselineHash || "")) {
+        this.baselineNumber = meta.baselineNumber;
+        this.baselineHash = meta.baselineHash;
+      } else {
+        throw new Error("Invalid archive metadata");
+      }
+    } catch (err) {
+      throw new Error(`Block archive metadata is corrupt: ${err.message}`);
+    }
+  }
+
+  saveMetadata() {
+    const tmp = `${this.metaFile}.tmp`;
+    const meta = {
+      version: 1,
+      baselineNumber: this.baselineNumber,
+      baselineHash: this.baselineHash,
+      savedAt: new Date().toISOString()
+    };
+    const fd = fs.openSync(tmp, "w", 0o600);
+    try {
+      fs.writeFileSync(fd, JSON.stringify(meta) + "\\n");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, this.metaFile);
   }
 
   load() {
     if (!fs.existsSync(this.file)) return;
     const raw = fs.readFileSync(this.file, "utf8");
-    const lines = raw.split("\n");
+    // Remove an incomplete final write before accepting future appends. Merely
+    // ignoring it would turn it into a corrupt middle line on the next append.
+    if (raw.length && !raw.endsWith("\\n")) {
+      const lastNewline = raw.lastIndexOf("\\n");
+      const validLength = lastNewline < 0 ? 0 : lastNewline + 1;
+      fs.truncateSync(this.file, Buffer.byteLength(raw.slice(0, validLength), "utf8"));
+      console.warn("BLOCK_ARCHIVE_INCOMPLETE_TAIL_TRUNCATED");
+    }
+    const cleanRaw = fs.readFileSync(this.file, "utf8");
+    const lines = cleanRaw.split("\\n");
     // Ignore a torn final line; never discard earlier complete records.
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
@@ -107,16 +153,21 @@ export class BlockArchive {
     if (this.baselineNumber === null && this.lastArchivedNumber === null) {
       // Start at the current fork head. The archive tracks blocks mined by this
       // Anvil instance, not the upstream Ethereum history already supplied by the fork.
+      const baselineBlock = await this.rpc("eth_getBlockByNumber", [latestHex, false]);
+      if (!baselineBlock?.hash) throw new Error(`Cannot read baseline block hash at ${latest}`);
       this.baselineNumber = latest;
-      console.log(`BLOCK_ARCHIVE_BASELINE block=${latest}`);
+      this.baselineHash = baselineBlock.hash;
+      this.saveMetadata();
+      console.log(`BLOCK_ARCHIVE_BASELINE block=${latest} hash=${baselineBlock.hash}`);
       return;
     }
     const cursor = this.lastArchivedNumber ?? this.baselineNumber;
     if (cursor === null) return;
-    if (this.lastArchivedNumber !== null && latest >= cursor) {
+    if (latest >= cursor) {
+      const expectedHash = this.lastArchivedNumber !== null ? this.lastArchivedHash : this.baselineHash;
       const activeTip = await this.rpc("eth_getBlockByNumber", ["0x" + cursor.toString(16), false]);
-      if (!activeTip || activeTip.hash?.toLowerCase() !== this.lastArchivedHash?.toLowerCase()) {
-        throw new Error(`CHAIN_DIVERGENCE at archived block ${cursor}; refusing to append a different history`);
+      if (!activeTip || activeTip.hash?.toLowerCase() !== expectedHash?.toLowerCase()) {
+        throw new Error(`CHAIN_DIVERGENCE at baseline/archive block ${cursor}; refusing to append a different history`);
       }
     }
     if (latest < cursor) {
