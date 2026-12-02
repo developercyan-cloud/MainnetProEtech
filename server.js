@@ -224,8 +224,29 @@ async function handlePublicRpcItem(item) {
   try {
     let result;
     if (item.method === "eth_getLogs" && blockArchive) {
-      const archived = blockArchive.getArchivedRpcResult(item.method, item.params || []);
-      const live = await rpc(item.method, item.params || []);
+      const filter = { ...(item.params?.[0] || {}) };
+      const archived = blockArchive.getArchivedRpcResult(item.method, [filter]);
+      let liveFilter = filter;
+      const archiveEnd = blockArchive.lastArchivedNumber;
+      const toNumber = value => {
+        if (value === undefined || value === null || value === "latest" || value === "pending") return null;
+        if (value === "earliest") return 0;
+        try { return Number(BigInt(value)); } catch { return null; }
+      };
+      if (filter.blockHash && blockArchive.recordsByHash.has(String(filter.blockHash).toLowerCase())) {
+        liveFilter = null;
+      } else if (archiveEnd !== null) {
+        const from = toNumber(filter.fromBlock ?? "0x0");
+        const to = toNumber(filter.toBlock);
+        if (from !== null && from <= archiveEnd) {
+          if (to !== null && to <= archiveEnd) {
+            liveFilter = null;
+          } else {
+            liveFilter = { ...filter, fromBlock: "0x" + (archiveEnd + 1).toString(16) };
+          }
+        }
+      }
+      const live = liveFilter ? await rpc(item.method, [liveFilter]) : [];
       const merged = new Map();
       for (const log of [...(archived.result || []), ...(live || [])]) {
         const key = `${String(log.blockHash || "").toLowerCase()}:${String(log.logIndex || "").toLowerCase()}`;
