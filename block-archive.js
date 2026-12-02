@@ -202,6 +202,125 @@ export class BlockArchive {
     if (this.timer) clearTimeout(this.timer);
   }
 
+  blockNumberFromTag(tag, fallback) {
+    if (tag === undefined || tag === null || tag === "latest" || tag === "pending") return fallback;
+    if (tag === "earliest") return 0;
+    try { return Number(BigInt(tag)); } catch { return fallback; }
+  }
+
+  getArchivedBlockByNumber(tag, fullTransactions = false) {
+    const number = this.blockNumberFromTag(tag, null);
+    if (number === null) return null;
+    const record = this.recordsByNumber.get(number);
+    if (!record) return null;
+    const block = record.block;
+    return {
+      ...block,
+      transactions: fullTransactions
+        ? block.transactions
+        : block.transactions.map(tx => typeof tx === "string" ? tx : tx.hash)
+    };
+  }
+
+  getArchivedBlockByHash(hash, fullTransactions = false) {
+    const record = this.recordsByHash.get(String(hash || "").toLowerCase());
+    if (!record) return null;
+    return {
+      ...record.block,
+      transactions: fullTransactions
+        ? record.block.transactions
+        : record.block.transactions.map(tx => typeof tx === "string" ? tx : tx.hash)
+    };
+  }
+
+  getArchivedLogs(filter = {}) {
+    const matches = [];
+    const addresses = filter.address === undefined
+      ? null
+      : (Array.isArray(filter.address) ? filter.address : [filter.address]).map(x => String(x).toLowerCase());
+    const topics = Array.isArray(filter.topics) ? filter.topics : [];
+
+    let from;
+    let to;
+    if (filter.blockHash) {
+      const record = this.recordsByHash.get(String(filter.blockHash).toLowerCase());
+      if (!record) return matches;
+      from = to = Number(BigInt(record.block.number));
+    } else {
+      from = this.blockNumberFromTag(filter.fromBlock, 0);
+      to = this.blockNumberFromTag(filter.toBlock, this.lastArchivedNumber ?? -1);
+    }
+    if (from === null || to === null || to < from) return matches;
+
+    for (const [number, record] of this.recordsByNumber) {
+      if (number < from || number > to) continue;
+      for (const receipt of record.receipts) {
+        for (const log of receipt.logs || []) {
+          if (addresses && !addresses.includes(String(log.address || "").toLowerCase())) continue;
+          let topicMatch = true;
+          for (let i = 0; i < topics.length; i++) {
+            const expected = topics[i];
+            if (expected === null || expected === undefined) continue;
+            const actual = String(log.topics?.[i] || "").toLowerCase();
+            const allowed = (Array.isArray(expected) ? expected : [expected]).map(x => String(x).toLowerCase());
+            if (!allowed.includes(actual)) { topicMatch = false; break; }
+          }
+          if (topicMatch) matches.push(log);
+        }
+      }
+    }
+    matches.sort((a, b) =>
+      Number(BigInt(a.blockNumber)) - Number(BigInt(b.blockNumber)) ||
+      Number(BigInt(a.transactionIndex)) - Number(BigInt(b.transactionIndex)) ||
+      Number(BigInt(a.logIndex)) - Number(BigInt(b.logIndex))
+    );
+    return matches;
+  }
+
+  getArchivedRpcResult(method, params = []) {
+    const p = params || [];
+    switch (method) {
+      case "eth_getBlockByNumber": {
+        const block = this.getArchivedBlockByNumber(p[0], Boolean(p[1]));
+        return block ? { handled: true, result: block } : { handled: false };
+      }
+      case "eth_getBlockByHash": {
+        const block = this.getArchivedBlockByHash(p[0], Boolean(p[1]));
+        return block ? { handled: true, result: block } : { handled: false };
+      }
+      case "eth_getTransactionByHash": {
+        const tx = this.transactions.get(String(p[0] || "").toLowerCase());
+        return tx ? { handled: true, result: tx } : { handled: false };
+      }
+      case "eth_getTransactionReceipt": {
+        const receipt = this.receipts.get(String(p[0] || "").toLowerCase());
+        return receipt ? { handled: true, result: receipt } : { handled: false };
+      }
+      case "eth_getBlockTransactionCountByNumber": {
+        const block = this.getArchivedBlockByNumber(p[0], true);
+        return block ? { handled: true, result: "0x" + block.transactions.length.toString(16) } : { handled: false };
+      }
+      case "eth_getBlockTransactionCountByHash": {
+        const block = this.getArchivedBlockByHash(p[0], true);
+        return block ? { handled: true, result: "0x" + block.transactions.length.toString(16) } : { handled: false };
+      }
+      case "eth_getTransactionByBlockNumberAndIndex": {
+        const block = this.getArchivedBlockByNumber(p[0], true);
+        const index = Number(BigInt(p[1] || "0x0"));
+        return block ? { handled: true, result: block.transactions[index] || null } : { handled: false };
+      }
+      case "eth_getTransactionByBlockHashAndIndex": {
+        const block = this.getArchivedBlockByHash(p[0], true);
+        const index = Number(BigInt(p[1] || "0x0"));
+        return block ? { handled: true, result: block.transactions[index] || null } : { handled: false };
+      }
+      case "eth_getLogs":
+        return { handled: true, result: this.getArchivedLogs(p[0] || {}) };
+      default:
+        return { handled: false };
+    }
+  }
+
   getStatus() {
     return {
       file: this.file,
