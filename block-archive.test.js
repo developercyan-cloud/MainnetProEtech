@@ -31,21 +31,40 @@ function fixtureRpc() {
   };
 }
 
-test("archives a newly mined block with full transaction and receipt, then reloads it", async () => {
+test("persists the fork-head baseline across restart and archives later transactions", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-archive-"));
   try {
     const f = fixtureRpc();
-    const archive = new BlockArchive({ dataDir: dir, rpc: f.rpc });
-    await archive.pollOnce(); // establish fork-head baseline
+    const first = new BlockArchive({ dataDir: dir, rpc: f.rpc });
+    await first.pollOnce(); // baseline must survive even if no transaction was archived yet
+    const restarted = new BlockArchive({ dataDir: dir, rpc: f.rpc });
     f.setLatest(17);
-    await archive.pollOnce();
-    const status = archive.getStatus();
+    await restarted.pollOnce();
+    const status = restarted.getStatus();
     assert.equal(status.archivedBlocks, 1);
     assert.equal(status.archivedTransactions, 1);
     const reloaded = new BlockArchive({ dataDir: dir, rpc: f.rpc });
     assert.equal(reloaded.getStatus().archivedBlocks, 1);
     assert.equal(reloaded.getStatus().archivedTransactions, 1);
     assert.equal(reloaded.recordsByNumber.get(17).receipts[0].transactionHash, f.tx.hash);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("truncates an incomplete final JSONL record before appending new records", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-archive-"));
+  try {
+    const f = fixtureRpc();
+    const archive = new BlockArchive({ dataDir: dir, rpc: f.rpc });
+    await archive.pollOnce();
+    fs.appendFileSync(path.join(dir, "anvil-block-archive.jsonl"), '{"partial":');
+    const restarted = new BlockArchive({ dataDir: dir, rpc: f.rpc });
+    f.setLatest(17);
+    await restarted.pollOnce();
+    const again = new BlockArchive({ dataDir: dir, rpc: f.rpc });
+    assert.equal(again.getStatus().archivedBlocks, 1);
+    assert.equal(again.getStatus().archivedTransactions, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
