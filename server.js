@@ -222,7 +222,24 @@ async function handlePublicRpcItem(item) {
     return rpcError(item.id, -32601, "Method is not available through the public RPC gateway");
   }
   try {
-    const result = await rpc(item.method, item.params || []);
+    let result;
+    if (item.method === "eth_getLogs" && blockArchive) {
+      const archived = blockArchive.getArchivedRpcResult(item.method, item.params || []);
+      const live = await rpc(item.method, item.params || []);
+      const merged = new Map();
+      for (const log of [...(archived.result || []), ...(live || [])]) {
+        const key = `${String(log.blockHash || "").toLowerCase()}:${String(log.logIndex || "").toLowerCase()}`;
+        merged.set(key, log);
+      }
+      result = [...merged.values()].sort((a, b) =>
+        Number(BigInt(a.blockNumber)) - Number(BigInt(b.blockNumber)) ||
+        Number(BigInt(a.transactionIndex)) - Number(BigInt(b.transactionIndex)) ||
+        Number(BigInt(a.logIndex)) - Number(BigInt(b.logIndex))
+      );
+    } else {
+      const archived = blockArchive?.getArchivedRpcResult(item.method, item.params || []);
+      result = archived?.handled ? archived.result : await rpc(item.method, item.params || []);
+    }
     return { jsonrpc: "2.0", id: item.id ?? null, result };
   } catch (err) {
     return rpcError(item.id, -32000, String(err.message || "RPC request failed").slice(0, 300));
