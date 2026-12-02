@@ -14,6 +14,7 @@ RUN npm install --omit=dev
 
 COPY server.js ./server.js
 COPY block-archive.js ./block-archive.js
+COPY rpc-batch.js ./rpc-batch.js
 COPY README.md ./README.md
 
 ENV NODE_ENV=production
