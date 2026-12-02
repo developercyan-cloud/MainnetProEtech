@@ -646,6 +646,9 @@ async function main() {
   startAnvil();
   await waitForAnvil();
   blockArchive = new BlockArchive({ dataDir: DATA_DIR, rpc, pollMs: Number(process.env.BLOCK_ARCHIVE_POLL_MS || 1000) });
+  // Establish the baseline or catch up any blocks mined since the last poll
+  // before exposing RPC to Blockscout or wallets.
+  await blockArchive.pollOnce();
   blockArchive.start();
   server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`RPC gateway listening on ${PORT}; Anvil is private on ${ANVIL_HOST}:${ANVIL_PORT}`);
@@ -656,7 +659,11 @@ async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`Received ${signal}; stopping block archive and saving a manual Anvil snapshot...`);
-  if (blockArchive) blockArchive.stop();
+  if (blockArchive) {
+    await blockArchive.stop();
+    try { await blockArchive.pollOnce(); }
+    catch (e) { console.error("BLOCK_ARCHIVE_FINAL_FLUSH_FAILED:", e.message); }
+  }
   try {
     const state = await rpc("anvil_dumpState");
     const tmp = `${MANUAL_SNAPSHOT_FILE}.tmp`;
