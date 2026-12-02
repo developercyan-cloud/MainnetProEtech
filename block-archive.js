@@ -261,8 +261,10 @@ export class BlockArchive {
       if (!record) return matches;
       from = to = Number(BigInt(record.block.number));
     } else {
-      from = this.blockNumberFromTag(filter.fromBlock, 0);
-      to = this.blockNumberFromTag(filter.toBlock, this.lastArchivedNumber ?? -1);
+      const archiveEnd = this.lastArchivedNumber ?? -1;
+      const fromFallback = filter.fromBlock === "latest" ? archiveEnd : archiveEnd + 1;
+      from = filter.fromBlock === undefined ? 0 : this.blockNumberFromTag(filter.fromBlock, fromFallback);
+      to = filter.toBlock === undefined ? archiveEnd : this.blockNumberFromTag(filter.toBlock, archiveEnd);
     }
     if (from === null || to === null || to < from) return matches;
 
