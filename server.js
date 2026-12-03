@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import { BlockArchive } from "./block-archive.js";
 import { processRpcBatch, MAX_RPC_BATCH_ITEMS } from "./rpc-batch.js";
 import { persistAnvilRpcState, restoreAnvilRpcState } from "./anvil-state-persistence.js";
+import { buildAnvilArgs } from "./anvil-start.js";
 
 const PORT = Number(process.env.PORT || 3000);
 const ANVIL_HOST = process.env.ANVIL_HOST || "127.0.0.1";
@@ -81,17 +82,20 @@ let shuttingDown = false;
 let transferInProgress = false;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-function startAnvil() {
-  const args = [
-    "--fork-url", FORK_URL,
-    "--chain-id", String(CHAIN_ID),
-    "--host", ANVIL_HOST,
-    "--port", String(ANVIL_PORT),
-    "--state", STATE_FILE,
-    "--state-interval", "1",
-    "--preserve-historical-states",
-    "--silent"
-  ];
+function startAnvil(forkBlockNumber = null) {
+  const args = buildAnvilArgs({
+    forkUrl: FORK_URL,
+    chainId: CHAIN_ID,
+    host: ANVIL_HOST,
+    port: ANVIL_PORT,
+    stateFile: STATE_FILE,
+    forkBlockNumber
+  });
+  if (forkBlockNumber !== null && forkBlockNumber !== undefined) {
+    console.log(`ANVIL_FORK_BLOCK_PINNED block=${forkBlockNumber}`);
+  } else {
+    console.log("ANVIL_FORK_BLOCK_PINNED none (first initialization)");
+  }
   anvil = spawn("anvil", args, { stdio: ["ignore", "inherit", "inherit"] });
   anvil.on("exit", (code, signal) => {
     console.error(`Anvil exited (code=${code}, signal=${signal})`);
@@ -685,9 +689,12 @@ app.post("/admin/snapshot", adminLimiter, requireAdmin, async (_req, res) => {
 
 let server;
 async function main() {
-  startAnvil();
-  await waitForAnvil();
+  // Load the durable archive before starting Anvil so its original upstream
+  // fork block can be pinned. Otherwise a restart silently forks at the newer
+  // Mainnet head, and locally archived blocks become a conflicting past.
   blockArchive = new BlockArchive({ dataDir: DATA_DIR, rpc, pollMs: Number(process.env.BLOCK_ARCHIVE_POLL_MS || 1000) });
+  startAnvil(blockArchive.baselineNumber);
+  await waitForAnvil();
   // Restore the exact Anvil RPC snapshot before comparing the active head with
   // the append-only archive. Migrate the previous manual snapshot if necessary.
   const restored = await restoreAnvilRpcState({
