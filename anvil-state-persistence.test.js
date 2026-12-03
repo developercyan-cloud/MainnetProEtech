@@ -155,7 +155,7 @@ test("probes an unversioned manual snapshot and accepts it only when its restore
     const rpc = async (method, params) => {
       calls.push([method, params]);
       if (method === "anvil_loadState") { loadedState = params[0]; return true; }
-      if (method === "eth_blockNumber") return loadedState === "0x2222" ? "0x1958c64" : "0x1958c63";
+      if (method === "eth_blockNumber") return loadedState === "0x2222" ? "0x1950fe4" : "0x1950fe3";
       if (method === "eth_getBlockByNumber") {
         if (loadedState === "0x2222") return { hash: archivedHash };
         return { hash: parentHash };
@@ -188,9 +188,9 @@ test("falls back to RPC snapshot when unversioned manual snapshot does not match
       lastArchivedHash: archivedHash,
       recordsByNumber: new Map([[26546148, { block: { parentHash } }]])
     };
-    const rpc = async method => {
-      if (method === "anvil_loadState") { loadedState = arguments; return true; }
-      if (method === "eth_blockNumber") return loadedState === "0x1111" ? "0x1958c63" : "0x1958c63";
+    const rpc = async (method, params) => {
+      if (method === "anvil_loadState") { loadedState = params[0]; return true; }
+      if (method === "eth_blockNumber") return "0x1950fe3";
       if (method === "eth_getBlockByNumber") return { hash: parentHash };
       throw new Error("Unexpected RPC method " + method);
     };
@@ -198,7 +198,7 @@ test("falls back to RPC snapshot when unversioned manual snapshot does not match
       () => restoreAnvilRpcState({ filePath: rpcFile, legacyFilePath: legacyFile, rpc, archive }),
       /ANVIL_RECOVERY_NO_VERIFIED_SNAPSHOT.*active_is_archived_parent/
     );
-    assert.equal(loadedState, undefined);
+    assert.equal(loadedState, "0x1111");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
