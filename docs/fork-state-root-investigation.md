@@ -50,3 +50,23 @@ An EIP-1186 proof is not by itself a post-transaction state root. A real impleme
 ## Decision gate
 
 Do not merge or deploy this branch. First run the probe against the existing Staging fork endpoint and an archive-capable upstream RPC. If either proof endpoint is unavailable, stop and select a different evidence-backed approach. If both are available, the next work item is a proof-backed Merkle Patricia trie updater (or a narrowly scoped upstream Foundry change), not a JSON-RPC response rewrite.
+
+
+## Mining-path confirmation (Foundry v1.10.1)
+
+The normal Ethereum block-mining path in `crates/anvil/src/eth/backend/mem/mod.rs` commits the executed state changes and then obtains the header root with:
+
+```rust
+ db.commit(&block_state);
+ let state_root = db.maybe_state_root().unwrap_or_default();
+```
+
+The resulting root is assigned to the Ethereum header before `hash_slow()` computes the block hash. Therefore, the zero is not introduced by the JSON-RPC gateway: it is selected by the Anvil mining path when the fork database cannot provide a root.
+
+The same source file contains a separate explicit comment for synthetic fork blocks used in bundle/call simulation: “Fork databases are partial, so their synthetic blocks use a zero state root.” That comment concerns the synthetic simulation path; the live mined-block behavior is explained by the `maybe_state_root().unwrap_or_default()` path above.
+
+## Implementation constraint
+
+Foundry's existing `StateRootCache` is not a drop-in fix for `ForkedDatabase`. It initializes its trie from the supplied account map and its incremental updates assume that trie represents the complete parent state. A fork cache only contains accounts and storage fetched so far. Feeding that partial map into `StateRootCache` would calculate a root for a different state, not the fork state.
+
+A correct proof-backed implementation must preserve opaque untouched trie subtrees from the parent root, verify account/storage proof paths, apply only the locally changed leaves, and produce the exact updated root. It also needs tests for account creation/deletion, storage writes/deletes, multiple transactions in one block, reverted transactions, and persistence/restart. Until that implementation and its independent proof vectors exist, no runtime patch is safe to deploy.
