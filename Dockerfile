@@ -4,22 +4,27 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends curl ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && curl -L https://foundry.paradigm.xyz | bash \
- && /root/.foundry/bin/foundryup
+ && /root/.foundry/bin/foundryup --install v1.10.1
 
 ENV PATH="/root/.foundry/bin:${PATH}"
+ENV FOUNDRY_VERSION=v1.10.1
 WORKDIR /app
 
-COPY package.json package-lock.json* ./
+COPY package.json ./
 RUN npm install --omit=dev
 
 COPY server.js ./server.js
+COPY block-archive.js ./block-archive.js
+COPY anvil-state-persistence.js ./anvil-state-persistence.js
+COPY anvil-start.js ./anvil-start.js
+COPY rpc-batch.js ./rpc-batch.js
 COPY README.md ./README.md
 
 ENV NODE_ENV=production
 ENV PORT=3000
 ENV ANVIL_HOST=127.0.0.1
 ENV ANVIL_PORT=8545
-ENV CHAIN_ID=31337
+ENV CHAIN_ID=1
 ENV DATA_DIR=/data
 
 EXPOSE 3000

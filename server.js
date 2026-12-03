@@ -6,19 +6,19 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { BlockArchive } from "./block-archive.js";
+import { processRpcBatch, MAX_RPC_BATCH_ITEMS } from "./rpc-batch.js";
+import { persistAnvilRpcState, restoreAnvilRpcState } from "./anvil-state-persistence.js";
+import { buildAnvilArgs } from "./anvil-start.js";
 
 const PORT = Number(process.env.PORT || 3000);
 const ANVIL_HOST = process.env.ANVIL_HOST || "127.0.0.1";
 const ANVIL_PORT = Number(process.env.ANVIL_PORT || 8545);
 const CHAIN_ID = Number(process.env.CHAIN_ID || 31337);
-// Keep fork reads below typical shared/free RPC provider budgets. Override only
-// after confirming the upstream provider's documented compute-unit allowance.
-const ANVIL_FORK_CUPS = Number(process.env.ANVIL_FORK_CUPS || 50);
-const ANVIL_FORK_RETRIES = Number(process.env.ANVIL_FORK_RETRIES || 10);
-const ANVIL_FORK_RETRY_BACKOFF_MS = Number(process.env.ANVIL_FORK_RETRY_BACKOFF_MS || 2000);
 const DATA_DIR = process.env.DATA_DIR || "/data";
 const STATE_FILE = path.join(DATA_DIR, "anvil-state.json");
 const MANUAL_SNAPSHOT_FILE = path.join(DATA_DIR, "manual-anvil-dump.json");
+const RPC_STATE_FILE = path.join(DATA_DIR, "anvil-rpc-state.hex");
 const TRANSFER_LOG_FILE = path.join(DATA_DIR, "usdt-transfer-audit.jsonl");
 const FORK_URL = process.env.ETHEREUM_RPC_URL;
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN;
@@ -77,24 +77,26 @@ function httpError(status, code, message, details = {}) {
 loadTransferAudit();
 
 let anvil;
+let blockArchive;
 let shuttingDown = false;
 let transferInProgress = false;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-function startAnvil() {
-  const args = [
-    "--fork-url", FORK_URL,
-    "--chain-id", String(CHAIN_ID),
-    "--host", ANVIL_HOST,
-    "--port", String(ANVIL_PORT),
-    "--state", STATE_FILE,
-    "--state-interval", "1",
-    "--compute-units-per-second", String(ANVIL_FORK_CUPS),
-    "--retries", String(ANVIL_FORK_RETRIES),
-    "--fork-retry-backoff", String(ANVIL_FORK_RETRY_BACKOFF_MS),
-    "--silent"
-  ];
-  console.log(`Anvil fork throttle: ${ANVIL_FORK_CUPS} compute units/sec, ${ANVIL_FORK_RETRIES} retries, ${ANVIL_FORK_RETRY_BACKOFF_MS}ms initial backoff; chain ID ${CHAIN_ID}`);
+function startAnvil(forkBlockNumber = null) {
+  const args = buildAnvilArgs({
+    forkUrl: FORK_URL,
+    chainId: CHAIN_ID,
+    host: ANVIL_HOST,
+    port: ANVIL_PORT,
+    stateFile: STATE_FILE,
+    forkBlockNumber
+  });
+  console.log(`Anvil fork throttle: ${process.env.ANVIL_FORK_CUPS || 50} compute units/sec, ${process.env.ANVIL_FORK_RETRIES || 10} retries, ${process.env.ANVIL_FORK_RETRY_BACKOFF_MS || 2000}ms initial backoff; chain ID ${CHAIN_ID}`);
+  if (forkBlockNumber !== null && forkBlockNumber !== undefined) {
+    console.log(`ANVIL_FORK_BLOCK_PINNED block=${forkBlockNumber}`);
+  } else {
+    console.log("ANVIL_FORK_BLOCK_PINNED none (first initialization)");
+  }
   anvil = spawn("anvil", args, { stdio: ["ignore", "inherit", "inherit"] });
   anvil.on("exit", (code, signal) => {
     console.error(`Anvil exited (code=${code}, signal=${signal})`);
@@ -200,7 +202,8 @@ app.get("/health", async (_req, res) => {
       chainId: Number.parseInt(chainId, 16),
       blockNumber: Number.parseInt(blockNumber, 16),
       stateFileConfigured: STATE_FILE,
-      forkConfigured: Boolean(FORK_URL)
+      forkConfigured: Boolean(FORK_URL),
+      blockArchive: blockArchive?.getStatus() || { ready: false }
     });
   } catch {
     res.status(503).json({ ok: false, error: "Anvil RPC unavailable" });
@@ -210,12 +213,21 @@ app.get("/health", async (_req, res) => {
 app.post("/rpc", publicLimiter, async (req, res) => {
   const payload = req.body;
   if (Array.isArray(payload)) {
-    if (payload.length > 20) return res.status(400).json(rpcError(null, -32600, "Batch too large"));
-    const results = [];
-    for (const item of payload) {
-      results.push(await handlePublicRpcItem(item));
+    if (payload.length === 0) {
+      return res.status(400).json(rpcError(null, -32600, "An empty JSON-RPC batch is invalid"));
     }
-    return res.json(results);
+    if (payload.length > MAX_RPC_BATCH_ITEMS) {
+      return res.status(400).json(rpcError(null, -32600,
+        `Batch too large; maximum is ${MAX_RPC_BATCH_ITEMS} requests`));
+    }
+    try {
+      const results = await processRpcBatch(payload, handlePublicRpcItem);
+      if (results.length === 0) return res.status(204).end();
+      return res.json(results);
+    } catch (err) {
+      console.error("RPC_BATCH_PROCESSING_ERROR:", err.message);
+      return res.status(500).json(rpcError(null, -32603, "Batch processing failed"));
+    }
   }
   const result = await handlePublicRpcItem(payload);
   res.json(result);
@@ -224,13 +236,81 @@ app.post("/rpc", publicLimiter, async (req, res) => {
 async function handlePublicRpcItem(item) {
   if (!validRpcPayload(item)) return rpcError(item?.id, -32600, "Invalid JSON-RPC request");
   if (!PUBLIC_METHODS.has(item.method)) {
-    return rpcError(item.id, -32601, "Method is not available through the public RPC gateway");
+    return item.id === undefined ? null :
+      rpcError(item.id, -32601, "Method is not available through the public RPC gateway");
   }
   try {
-    const result = await rpc(item.method, item.params || []);
-    return { jsonrpc: "2.0", id: item.id ?? null, result };
+    let result;
+    if (item.method === "eth_getLogs" && blockArchive) {
+      const filter = { ...(item.params?.[0] || {}) };
+      const archived = blockArchive.getArchivedRpcResult(item.method, [filter]);
+      const archiveEnd = blockArchive.lastArchivedNumber;
+      const baseline = blockArchive.baselineNumber;
+      const toNumber = value => {
+        if (value === undefined || value === null || value === "latest" || value === "pending") return null;
+        if (value === "earliest") return 0;
+        try { return Number(BigInt(value)); } catch { return null; }
+      };
+      const liveResults = [];
+      const runLiveRange = async (from, to) => {
+        if (from !== null && to !== null && to < from) return;
+        const range = { ...filter };
+        delete range.blockHash;
+        if (from !== null) range.fromBlock = "0x" + from.toString(16);
+        if (to !== null) range.toBlock = "0x" + to.toString(16);
+        const logs = await rpc(item.method, [range]);
+        if (Array.isArray(logs)) liveResults.push(...logs);
+      };
+
+      if (filter.blockHash) {
+        if (!blockArchive.recordsByHash.has(String(filter.blockHash).toLowerCase())) {
+          const logs = await rpc(item.method, [filter]);
+          if (Array.isArray(logs)) liveResults.push(...logs);
+        }
+      } else if (archiveEnd !== null && baseline !== null) {
+        const requestedFrom = filter.fromBlock === undefined
+          ? 0
+          : (toNumber(filter.fromBlock) ?? (filter.fromBlock === "latest" ? archiveEnd : archiveEnd + 1));
+        const requestedTo = toNumber(filter.toBlock);
+        // The archive starts AFTER the baseline. Preserve upstream fork logs
+        // before the baseline, use the durable archive for locally mined blocks,
+        // and query Anvil only for the unarchived live tail.
+        if (requestedFrom <= baseline) {
+          await runLiveRange(requestedFrom, Math.min(requestedTo ?? baseline, baseline));
+        }
+        const archiveFrom = Math.max(requestedFrom, baseline + 1);
+        const archiveTo = Math.min(requestedTo ?? archiveEnd, archiveEnd);
+        const archivedRange = archiveFrom <= archiveTo
+          ? blockArchive.getArchivedRpcResult(item.method, [{
+              ...filter,
+              fromBlock: "0x" + archiveFrom.toString(16),
+              toBlock: "0x" + archiveTo.toString(16)
+            }]).result || []
+          : [];
+        if (requestedTo === null || requestedTo > archiveEnd) {
+          await runLiveRange(Math.max(requestedFrom, archiveEnd + 1), requestedTo);
+        }
+        archived.result = archivedRange;
+      } else {
+        await runLiveRange(null, null);
+      }
+      const merged = new Map();
+      for (const log of [...(archived.result || []), ...liveResults]) {
+        const key = `${String(log.blockHash || "").toLowerCase()}:${String(log.logIndex || "").toLowerCase()}`;
+        merged.set(key, log);
+      }
+      result = [...merged.values()].sort((a, b) =>
+        Number(BigInt(a.blockNumber)) - Number(BigInt(b.blockNumber)) ||
+        Number(BigInt(a.transactionIndex)) - Number(BigInt(b.transactionIndex)) ||
+        Number(BigInt(a.logIndex)) - Number(BigInt(b.logIndex))
+      );
+    } else {
+      const archived = blockArchive?.getArchivedRpcResult(item.method, item.params || []);
+      result = archived?.handled ? archived.result : await rpc(item.method, item.params || []);
+    }
+    return item.id === undefined ? null : { jsonrpc: "2.0", id: item.id, result };
   } catch (err) {
-    return rpcError(item.id, -32000, String(err.message || "RPC request failed").slice(0, 300));
+    return item.id === undefined ? null : rpcError(item.id, -32000, String(err.message || "RPC request failed").slice(0, 300));
   }
 }
 
@@ -610,8 +690,25 @@ app.post("/admin/snapshot", adminLimiter, requireAdmin, async (_req, res) => {
 
 let server;
 async function main() {
-  startAnvil();
+  // Load the durable archive before starting Anvil so its original upstream
+  // fork block can be pinned. Otherwise a restart silently forks at the newer
+  // Mainnet head, and locally archived blocks become a conflicting past.
+  blockArchive = new BlockArchive({ dataDir: DATA_DIR, rpc, pollMs: Number(process.env.BLOCK_ARCHIVE_POLL_MS || 1000) });
+  startAnvil(blockArchive.baselineNumber);
   await waitForAnvil();
+  // Restore the exact Anvil RPC snapshot before comparing the active head with
+  // the append-only archive. Migrate the previous manual snapshot if necessary.
+  const restored = await restoreAnvilRpcState({
+    filePath: RPC_STATE_FILE,
+    legacyFilePath: MANUAL_SNAPSHOT_FILE,
+    rpc,
+    archive: blockArchive
+  });
+  if (restored.restored) console.log(`ANVIL_STATE_RESTORED source=${restored.source}`);
+  // Establish the baseline or catch up any blocks mined since the last poll
+  // before exposing RPC to Blockscout or wallets.
+  await blockArchive.pollOnce();
+  blockArchive.start();
   server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`RPC gateway listening on ${PORT}; Anvil is private on ${ANVIL_HOST}:${ANVIL_PORT}`);
     console.log(`Chain ID ${CHAIN_ID}; state file ${STATE_FILE}`);
@@ -620,18 +717,72 @@ async function main() {
 async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.log(`Received ${signal}; saving a manual Anvil snapshot...`);
-  try {
-    const state = await rpc("anvil_dumpState");
-    const tmp = `${MANUAL_SNAPSHOT_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ state, savedAt: new Date().toISOString() }, null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, MANUAL_SNAPSHOT_FILE);
-  } catch (e) {
-    console.error("MANUAL_SNAPSHOT_SAVE_FAILED:", e.message);
+  console.log(`Received ${signal}; draining RPC, archiving the final head, and persisting Anvil state...`);
+
+  // Stop accepting new wallet/indexer requests before taking the final snapshot.
+  if (server) {
+    await new Promise(resolve => server.close(resolve));
+    server = null;
   }
-  if (server) server.close();
-  if (anvil && !anvil.killed) anvil.kill("SIGTERM");
-  setTimeout(() => process.exit(0), 1500).unref();
+
+  if (blockArchive) {
+    await blockArchive.stop();
+    try {
+      await blockArchive.pollOnce();
+    } catch (e) {
+      console.error("BLOCK_ARCHIVE_FINAL_FLUSH_FAILED:", e.message);
+      process.exitCode = 1;
+    }
+  }
+
+  try {
+    const [state, latestHex] = await Promise.all([rpc("anvil_dumpState"), rpc("eth_blockNumber")]);
+    const latestBlock = await rpc("eth_getBlockByNumber", [latestHex, false]);
+    if (!latestBlock?.hash) throw new Error("Cannot verify Anvil head before state persistence");
+    if (blockArchive) {
+      const archiveStatus = blockArchive.getStatus();
+      if (archiveStatus.lastArchivedNumber !== Number(BigInt(latestHex)) ||
+          archiveStatus.lastArchivedHash?.toLowerCase() !== latestBlock.hash.toLowerCase()) {
+        throw new Error("ARCHIVE_HEAD_MISMATCH: refusing to persist a state that does not match the durable archive");
+      }
+    }
+
+    // anvil_dumpState returns a hex payload for anvil_loadState, not the CLI --state JSON file.
+    // Keep it in a dedicated file; the manual backup remains a migration-compatible wrapper.
+    await persistAnvilRpcState(RPC_STATE_FILE, state);
+
+    const manualTmp = `${MANUAL_SNAPSHOT_FILE}.tmp`;
+    const manualFd = fs.openSync(manualTmp, "w", 0o600);
+    try {
+      fs.writeFileSync(manualFd, JSON.stringify({
+        state,
+        savedAt: new Date().toISOString(),
+        blockNumber: latestHex,
+        blockHash: latestBlock.hash
+      }, null, 2) + "\n");
+      fs.fsyncSync(manualFd);
+    } finally {
+      fs.closeSync(manualFd);
+    }
+    fs.renameSync(manualTmp, MANUAL_SNAPSHOT_FILE);
+    console.log(`ANVIL_STATE_PERSISTED block=${Number(BigInt(latestHex))} hash=${latestBlock.hash} file=${RPC_STATE_FILE}`);
+  } catch (e) {
+    console.error("ANVIL_STATE_PERSIST_FAILED:", e.message);
+    process.exitCode = 1;
+  }
+
+  // Let Anvil complete its own --state shutdown flush before the parent exits.
+  if (anvil && !anvil.killed) {
+    await new Promise(resolve => {
+      const timeout = setTimeout(() => {
+        console.error("ANVIL_SHUTDOWN_TIMEOUT: child did not exit within 15 seconds");
+        resolve();
+      }, 15000);
+      anvil.once("exit", () => { clearTimeout(timeout); resolve(); });
+      anvil.kill("SIGTERM");
+    });
+  }
+  process.exit(process.exitCode || 0);
 }
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 process.on("SIGINT", () => shutdown("SIGINT"));
