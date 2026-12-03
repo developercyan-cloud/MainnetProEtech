@@ -6,6 +6,7 @@ on:
     branches:
       - fix/durable-block-history
       - fix/durable-block-history-rpc-batches
+      - integration/pinned-fork-history-on-main
   pull_request:
     branches:
       - main
