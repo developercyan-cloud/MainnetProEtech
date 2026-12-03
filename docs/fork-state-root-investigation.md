@@ -70,3 +70,23 @@ The same source file contains a separate explicit comment for synthetic fork blo
 Foundry's existing `StateRootCache` is not a drop-in fix for `ForkedDatabase`. It initializes its trie from the supplied account map and its incremental updates assume that trie represents the complete parent state. A fork cache only contains accounts and storage fetched so far. Feeding that partial map into `StateRootCache` would calculate a root for a different state, not the fork state.
 
 A correct proof-backed implementation must preserve opaque untouched trie subtrees from the parent root, verify account/storage proof paths, apply only the locally changed leaves, and produce the exact updated root. It also needs tests for account creation/deletion, storage writes/deletes, multiple transactions in one block, reverted transactions, and persistence/restart. Until that implementation and its independent proof vectors exist, no runtime patch is safe to deploy.
+
+
+## Alloy v0.9 API review (Foundry v1.10.1 dependency)
+
+The Foundry v1.10.1 workspace pins the `alloy-trie` dependency to the `0.9` series. The matching Alloy Trie v0.9.0 source provides:
+
+- `verify_proof(root, key, expected_value, proof)`, which verifies a trie path against a supplied root.
+- `HashBuilder::add_leaf(key, value)`, for inserting a known leaf.
+- `HashBuilder::add_branch(key, hash, stored_in_database)`, for inserting an opaque subtree hash at a nibble path.
+- `HashBuilder::with_updates(true)` and `split()`, which expose updated branch-node data.
+
+This is a meaningful building block: a future updater may be able to combine locally changed leaves with authenticated, untouched subtree hashes instead of loading the entire Ethereum state. However, `verify_proof` is a verifier, not a proof updater. `HashBuilder` is an ordered trie constructor, not a complete sparse-trie mutation API. The missing engineering step is to merge multiple account/storage proofs into a canonical, non-overlapping frontier of authenticated subtree hashes and changed leaves, including exclusion proofs and structural changes where branches/extensions collapse or split.
+
+**Current feasibility status: promising, not yet proven.** The API review does not establish that a correct updater can be implemented by simply feeding EIP-1186 proof nodes to `HashBuilder`. Before runtime changes, a standalone test must prove that the reconstructed parent root equals the canonical parent root for a multi-account fixture, then apply a changed account leaf and independently match the expected post-state root. The same must be done for storage tries before handling real Anvil execution.
+
+Source references:
+- [Foundry v1.10.1 dependency declaration](https://github.com/foundry-rs/foundry/blob/v1.10.1/Cargo.toml)
+- [Alloy Trie v0.9.0 proof verifier](https://github.com/alloy-rs/trie/blob/v0.9.0/src/proof/verify.rs)
+- [Alloy Trie v0.9.0 HashBuilder](https://github.com/alloy-rs/trie/blob/v0.9.0/src/hash_builder/mod.rs)
+- [Alloy Trie v0.9.0 proof module](https://github.com/alloy-rs/trie/blob/v0.9.0/src/proof/mod.rs)
