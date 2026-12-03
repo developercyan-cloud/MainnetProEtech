@@ -298,7 +298,7 @@ async function handlePublicRpcItem(item) {
               toBlock: "0x" + archiveTo.toString(16)
             }]).result || []
           : [];
-        if (requestedTo === null || requestedTo > archiveEnd) {
+        if (!recoveryBlocked && (requestedTo === null || requestedTo > archiveEnd)) {
           await runLiveRange(Math.max(requestedFrom, archiveEnd + 1), requestedTo);
         }
         archived.result = archivedRange;
@@ -316,8 +316,22 @@ async function handlePublicRpcItem(item) {
         Number(BigInt(a.logIndex)) - Number(BigInt(b.logIndex))
       );
     } else {
-      const archived = blockArchive?.getArchivedRpcResult(item.method, item.params || []);
-      result = archived?.handled ? archived.result : await rpc(item.method, item.params || []);
+      const params = [...(item.params || [])];
+      if (recoveryBlocked && item.method === "eth_blockNumber") {
+        result = blockArchive?.lastArchivedNumber === null || blockArchive?.lastArchivedNumber === undefined
+          ? await rpc(item.method, params)
+          : "0x" + blockArchive.lastArchivedNumber.toString(16);
+      } else {
+        // In recovery mode, latest/pending refer to the durable archive head,
+        // not the one-block-behind Anvil process. Normal mode keeps live RPC semantics.
+        if (recoveryBlocked && item.method === "eth_getBlockByNumber" &&
+            (params[0] === "latest" || params[0] === "pending") &&
+            blockArchive?.lastArchivedNumber !== null && blockArchive?.lastArchivedNumber !== undefined) {
+          params[0] = "0x" + blockArchive.lastArchivedNumber.toString(16);
+        }
+        const archived = blockArchive?.getArchivedRpcResult(item.method, params);
+        result = archived?.handled ? archived.result : await rpc(item.method, params);
+      }
     }
     return item.id === undefined ? null : { jsonrpc: "2.0", id: item.id, result };
   } catch (err) {
