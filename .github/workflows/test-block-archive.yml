@@ -21,3 +21,4 @@ jobs:
         with:
           node-version: 22
       - run: npm test
+      - run: docker build --pull -t mainnetproetech-staging-check .
