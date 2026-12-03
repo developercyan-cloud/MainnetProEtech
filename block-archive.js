@@ -157,14 +157,17 @@ export class BlockArchive {
     const latestHex = await this.rpc("eth_blockNumber");
     const latest = Number(BigInt(latestHex));
     if (this.baselineNumber === null && this.lastArchivedNumber === null) {
-      // Start at the current fork head. The archive tracks blocks mined by this
-      // Anvil instance, not the upstream Ethereum history already supplied by the fork.
+      // Persist the fork-head block itself (including its transactions and receipts),
+      // not only its hash. This makes the archive independently able to answer
+      // lookups for the baseline if Anvil no longer serves that historical block
+      // after a restart. Earlier upstream fork history remains provided by the fork RPC.
       const baselineBlock = await this.rpc("eth_getBlockByNumber", [latestHex, false]);
       if (!baselineBlock?.hash) throw new Error(`Cannot read baseline block hash at ${latest}`);
       this.baselineNumber = latest;
       this.baselineHash = baselineBlock.hash;
+      await this.saveBlock(latest);
       this.saveMetadata();
-      console.log(`BLOCK_ARCHIVE_BASELINE block=${latest} hash=${baselineBlock.hash}`);
+      console.log(`BLOCK_ARCHIVE_BASELINE block=${latest} hash=${baselineBlock.hash} persisted=true`);
       return;
     }
     const cursor = this.lastArchivedNumber ?? this.baselineNumber;
