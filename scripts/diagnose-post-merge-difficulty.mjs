@@ -38,15 +38,19 @@ function asBigInt(value) {
 }
 
 try {
-  const [clientVersion, chainId, block] = await Promise.all([
+  const [clientVersion, chainId, block, latest] = await Promise.all([
     rpc("web3_clientVersion"),
     rpc("eth_chainId"),
-    rpc("eth_getBlockByHash", [blockHash, false])
+    rpc("eth_getBlockByHash", [blockHash, false]),
+    rpc("eth_getBlockByNumber", ["latest", false])
   ]);
 
   if (!block) throw new Error("Target block was not found by hash.");
+  if (!latest) throw new Error("Latest block was not returned.");
   const parent = await rpc("eth_getBlockByHash", [block.parentHash, false]);
-  if (!parent) throw new Error("Parent block was not found by hash.");
+  const latestParent = await rpc("eth_getBlockByHash", [latest.parentHash, false]);
+  if (!parent) throw new Error("Target parent block was not found by hash.");
+  if (!latestParent) throw new Error("Latest parent block was not found by hash.");
 
   const difficulty = asBigInt(block.difficulty);
   const parentMixHash = parent.mixHash?.toLowerCase() ?? null;
@@ -71,10 +75,21 @@ try {
       difficulty: parent.difficulty,
       mixHash: parent.mixHash
     },
+    latest: {
+      number: Number(asBigInt(latest.number)),
+      hash: latest.hash,
+      parentHash: latest.parentHash,
+      difficulty: latest.difficulty,
+      mixHash: latest.mixHash,
+      parentDifficulty: latestParent.difficulty,
+      parentMixHash: latestParent.mixHash
+    },
     checks: {
       returnedHashMatchesRequested: block.hash.toLowerCase() === blockHash.toLowerCase(),
       postMergeDifficultyIsZero,
-      difficultyEqualsParentMixHash: matchesParentMixHash
+      difficultyEqualsParentMixHash: matchesParentMixHash,
+      latestPostMergeDifficultyIsZero: asBigInt(latest.difficulty) === 0n,
+      latestDifficultyEqualsParentMixHash: latest.difficulty.toLowerCase() === latestParent.mixHash.toLowerCase()
     }
   };
 
