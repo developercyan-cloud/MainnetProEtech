@@ -30,7 +30,7 @@ export class BlockArchive {
     // Recover metadata if the process stopped after the baseline JSONL record
     // was fsynced but before the metadata rename completed.
     if (this.baselineNumber === null && this.recordsByNumber.size > 0) {
-      const firstArchivedNumber = Math.min(...this.recordsByNumber.keys());
+      const firstArchivedNumber = this.recordsByNumber.keys().next().value;
       const firstRecord = this.recordsByNumber.get(firstArchivedNumber);
       this.baselineNumber = firstArchivedNumber;
       this.baselineHash = firstRecord.block.hash;
