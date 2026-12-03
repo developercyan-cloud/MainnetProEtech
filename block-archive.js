@@ -231,8 +231,8 @@ export class BlockArchive {
     try { return Number(BigInt(tag)); } catch { return fallback; }
   }
 
-  getArchivedBlockByNumber(tag, fullTransactions = false, fallback = this.lastArchivedNumber) {
-    const number = this.blockNumberFromTag(tag, fallback);
+  getArchivedBlockByNumber(tag, fullTransactions = false) {
+    const number = this.blockNumberFromTag(tag, null);
     if (number === null) return null;
     const record = this.recordsByNumber.get(number);
     if (!record) return null;
@@ -305,10 +305,6 @@ export class BlockArchive {
   getArchivedRpcResult(method, params = []) {
     const p = params || [];
     switch (method) {
-      case "eth_blockNumber":
-        return this.lastArchivedNumber === null
-          ? { handled: false }
-          : { handled: true, result: "0x" + this.lastArchivedNumber.toString(16) };
       case "eth_getBlockByNumber": {
         const block = this.getArchivedBlockByNumber(p[0], Boolean(p[1]));
         return block ? { handled: true, result: block } : { handled: false };
