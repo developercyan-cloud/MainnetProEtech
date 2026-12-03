@@ -216,9 +216,8 @@ app.get("/health", async (_req, res) => {
 });
 
 app.post("/rpc", publicLimiter, async (req, res) => {
-  if (recoveryBlocked) {
-    return res.status(503).json(rpcError(null, -32000, "Fork recovery is blocked; RPC is read-disabled to prevent indexing an unreconciled chain"));
-  }
+  // During blocked recovery, expose only read-only RPC backed by the durable archive
+  // and current Anvil state. Never accept transaction submissions until recovery clears.
   const payload = req.body;
   if (Array.isArray(payload)) {
     if (payload.length === 0) {
@@ -246,6 +245,10 @@ async function handlePublicRpcItem(item) {
   if (!PUBLIC_METHODS.has(item.method)) {
     return item.id === undefined ? null :
       rpcError(item.id, -32601, "Method is not available through the public RPC gateway");
+  }
+  if (recoveryBlocked && item.method === "eth_sendRawTransaction") {
+    return item.id === undefined ? null :
+      rpcError(item.id, -32000, "Fork recovery is blocked; transaction submission is disabled until state and archive are reconciled");
   }
   try {
     let result;
@@ -295,7 +298,7 @@ async function handlePublicRpcItem(item) {
               toBlock: "0x" + archiveTo.toString(16)
             }]).result || []
           : [];
-        if (requestedTo === null || requestedTo > archiveEnd) {
+        if (!recoveryBlocked && (requestedTo === null || requestedTo > archiveEnd)) {
           await runLiveRange(Math.max(requestedFrom, archiveEnd + 1), requestedTo);
         }
         archived.result = archivedRange;
@@ -313,8 +316,22 @@ async function handlePublicRpcItem(item) {
         Number(BigInt(a.logIndex)) - Number(BigInt(b.logIndex))
       );
     } else {
-      const archived = blockArchive?.getArchivedRpcResult(item.method, item.params || []);
-      result = archived?.handled ? archived.result : await rpc(item.method, item.params || []);
+      const params = [...(item.params || [])];
+      if (recoveryBlocked && item.method === "eth_blockNumber") {
+        result = blockArchive?.lastArchivedNumber === null || blockArchive?.lastArchivedNumber === undefined
+          ? await rpc(item.method, params)
+          : "0x" + blockArchive.lastArchivedNumber.toString(16);
+      } else {
+        // In recovery mode, latest/pending refer to the durable archive head,
+        // not the one-block-behind Anvil process. Normal mode keeps live RPC semantics.
+        if (recoveryBlocked && item.method === "eth_getBlockByNumber" &&
+            (params[0] === "latest" || params[0] === "pending") &&
+            blockArchive?.lastArchivedNumber !== null && blockArchive?.lastArchivedNumber !== undefined) {
+          params[0] = "0x" + blockArchive.lastArchivedNumber.toString(16);
+        }
+        const archived = blockArchive?.getArchivedRpcResult(item.method, params);
+        result = archived?.handled ? archived.result : await rpc(item.method, params);
+      }
     }
     return item.id === undefined ? null : { jsonrpc: "2.0", id: item.id, result };
   } catch (err) {
