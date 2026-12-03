@@ -753,7 +753,7 @@ async function main() {
   // RPC responses remain backed by the existing archive and/or current Anvil
   // state. This lets the explorer and health endpoint operate while recovery
   // is investigated, without claiming the two histories are reconciled.
-  blockArchive.start();
+  if (!recoveryBlocked) blockArchive.start();
   server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`RPC gateway listening on ${PORT}; Anvil is private on ${ANVIL_HOST}:${ANVIL_PORT}`);
     console.log(`Chain ID ${CHAIN_ID}; state file ${STATE_FILE}`);
@@ -770,13 +770,16 @@ async function shutdown(signal) {
   }
   if (blockArchive) {
     await blockArchive.stop();
-    try { await blockArchive.pollOnce(); }
-    catch (e) {
-      console.error("BLOCK_ARCHIVE_FINAL_FLUSH_FAILED:", e.message);
-      process.exitCode = 1;
+    if (!recoveryBlocked) {
+      try { await blockArchive.pollOnce(); }
+      catch (e) {
+        console.error("BLOCK_ARCHIVE_FINAL_FLUSH_FAILED:", e.message);
+        process.exitCode = 1;
+      }
     }
   }
   try {
+    if (recoveryBlocked) throw new Error("RECOVERY_BLOCKED: refusing to archive or persist an unreconciled Anvil state");
     const [state, latestHex] = await Promise.all([rpc("anvil_dumpState"), rpc("eth_blockNumber")]);
     const latestBlock = await rpc("eth_getBlockByNumber", [latestHex, false]);
     if (!latestBlock?.hash) throw new Error("Cannot verify Anvil head before state persistence");
