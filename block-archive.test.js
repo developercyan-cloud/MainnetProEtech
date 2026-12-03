@@ -55,6 +55,26 @@ test("persists the fork-head baseline across restart and archives later transact
   }
 });
 
+test("rebuilds baseline metadata if shutdown interrupts the metadata write", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-archive-"));
+  try {
+    const f = fixtureRpc();
+    const first = new BlockArchive({ dataDir: dir, rpc: f.rpc });
+    await first.pollOnce();
+    fs.rmSync(path.join(dir, "anvil-block-archive.meta.json"), { force: true });
+
+    const restarted = new BlockArchive({ dataDir: dir, rpc: f.rpc });
+    assert.equal(restarted.getStatus().baselineNumber, 16);
+    assert.equal(restarted.getStatus().archivedBlocks, 1);
+    f.setLatest(17);
+    await restarted.pollOnce();
+    assert.equal(restarted.getStatus().archivedBlocks, 2);
+    assert.equal(restarted.getStatus().archivedTransactions, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("serves the persisted fork-head baseline after Anvil loses its historical block", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-archive-"));
   try {
