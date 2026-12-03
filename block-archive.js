@@ -27,6 +27,16 @@ export class BlockArchive {
     fs.mkdirSync(dataDir, { recursive: true });
     this.loadMetadata();
     this.load();
+    // Recover metadata if the process stopped after the baseline JSONL record
+    // was fsynced but before the metadata rename completed.
+    if (this.baselineNumber === null && this.recordsByNumber.size > 0) {
+      const firstArchivedNumber = Math.min(...this.recordsByNumber.keys());
+      const firstRecord = this.recordsByNumber.get(firstArchivedNumber);
+      this.baselineNumber = firstArchivedNumber;
+      this.baselineHash = firstRecord.block.hash;
+      this.saveMetadata();
+      console.warn(`BLOCK_ARCHIVE_BASELINE_METADATA_RECOVERED block=${firstArchivedNumber}`);
+    }
   }
 
   loadMetadata() {
