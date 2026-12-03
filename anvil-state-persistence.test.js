@@ -59,6 +59,64 @@ test("restores legacy manual snapshot and verifies exact archived block hash", a
   }
 });
 
+test("selects a legacy snapshot proven to match the archive over an unversioned RPC dump", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rpc-state-"));
+  try {
+    const rpcFile = path.join(dir, "state.hex");
+    const legacyFile = path.join(dir, "manual.json");
+    const archivedHash = "0x" + "a".repeat(64);
+    fs.writeFileSync(rpcFile, "0x1111");
+    fs.writeFileSync(legacyFile, JSON.stringify({
+      state: "0x2222",
+      blockNumber: "0x63",
+      blockHash: archivedHash
+    }));
+    const calls = [];
+    const archive = { lastArchivedNumber: 99, lastArchivedHash: archivedHash };
+    const rpc = async (method, params) => {
+      calls.push([method, params]);
+      if (method === "anvil_loadState") return true;
+      if (method === "eth_blockNumber") return "0x63";
+      if (method === "eth_getBlockByNumber") return { hash: archivedHash };
+      throw new Error("Unexpected RPC method " + method);
+    };
+    const result = await restoreAnvilRpcState({
+      filePath: rpcFile, legacyFilePath: legacyFile, rpc, archive
+    });
+    assert.equal(result.source, legacyFile);
+    assert.equal(calls[0][1][0], "0x2222");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fails closed and reports parent relationship when snapshot is behind archive", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rpc-state-"));
+  try {
+    const target = path.join(dir, "state.hex");
+    fs.writeFileSync(target, "0x1234");
+    const activeHash = "0x" + "b".repeat(64);
+    const archivedHash = "0x" + "a".repeat(64);
+    const archive = {
+      lastArchivedNumber: 100,
+      lastArchivedHash: archivedHash,
+      recordsByNumber: new Map([[100, { block: { parentHash: activeHash } }]])
+    };
+    const rpc = async method => {
+      if (method === "anvil_loadState") return true;
+      if (method === "eth_blockNumber") return "0x63";
+      if (method === "eth_getBlockByNumber") return { hash: activeHash };
+      throw new Error("Unexpected RPC method " + method);
+    };
+    await assert.rejects(
+      () => restoreAnvilRpcState({ filePath: target, rpc, archive }),
+      /active_is_archived_parent/
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("fails closed when restored state diverges from the archive", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rpc-state-"));
   try {
