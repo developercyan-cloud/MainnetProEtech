@@ -8,6 +8,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { BlockArchive } from "./block-archive.js";
 import { processRpcBatch, MAX_RPC_BATCH_ITEMS } from "./rpc-batch.js";
+import { persistAnvilRpcState, restoreAnvilRpcState } from "./anvil-state-persistence.js";
 
 const PORT = Number(process.env.PORT || 3000);
 const ANVIL_HOST = process.env.ANVIL_HOST || "127.0.0.1";
@@ -16,6 +17,7 @@ const CHAIN_ID = Number(process.env.CHAIN_ID || 31337);
 const DATA_DIR = process.env.DATA_DIR || "/data";
 const STATE_FILE = path.join(DATA_DIR, "anvil-state.json");
 const MANUAL_SNAPSHOT_FILE = path.join(DATA_DIR, "manual-anvil-dump.json");
+const RPC_STATE_FILE = path.join(DATA_DIR, "anvil-rpc-state.hex");
 const TRANSFER_LOG_FILE = path.join(DATA_DIR, "usdt-transfer-audit.jsonl");
 const FORK_URL = process.env.ETHEREUM_RPC_URL;
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN;
@@ -686,6 +688,15 @@ async function main() {
   startAnvil();
   await waitForAnvil();
   blockArchive = new BlockArchive({ dataDir: DATA_DIR, rpc, pollMs: Number(process.env.BLOCK_ARCHIVE_POLL_MS || 1000) });
+  // Restore the exact Anvil RPC snapshot before comparing the active head with
+  // the append-only archive. Migrate the previous manual snapshot if necessary.
+  const restored = await restoreAnvilRpcState({
+    filePath: RPC_STATE_FILE,
+    legacyFilePath: MANUAL_SNAPSHOT_FILE,
+    rpc,
+    archive: blockArchive
+  });
+  if (restored.restored) console.log(`ANVIL_STATE_RESTORED source=${restored.source}`);
   // Establish the baseline or catch up any blocks mined since the last poll
   // before exposing RPC to Blockscout or wallets.
   await blockArchive.pollOnce();
@@ -698,23 +709,72 @@ async function main() {
 async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.log(`Received ${signal}; stopping block archive and saving a manual Anvil snapshot...`);
+  console.log(`Received ${signal}; draining RPC, archiving the final head, and persisting Anvil state...`);
+
+  // Stop accepting new wallet/indexer requests before taking the final snapshot.
+  if (server) {
+    await new Promise(resolve => server.close(resolve));
+    server = null;
+  }
+
   if (blockArchive) {
     await blockArchive.stop();
-    try { await blockArchive.pollOnce(); }
-    catch (e) { console.error("BLOCK_ARCHIVE_FINAL_FLUSH_FAILED:", e.message); }
+    try {
+      await blockArchive.pollOnce();
+    } catch (e) {
+      console.error("BLOCK_ARCHIVE_FINAL_FLUSH_FAILED:", e.message);
+      process.exitCode = 1;
+    }
   }
+
   try {
-    const state = await rpc("anvil_dumpState");
-    const tmp = `${MANUAL_SNAPSHOT_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ state, savedAt: new Date().toISOString() }, null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, MANUAL_SNAPSHOT_FILE);
+    const [state, latestHex] = await Promise.all([rpc("anvil_dumpState"), rpc("eth_blockNumber")]);
+    const latestBlock = await rpc("eth_getBlockByNumber", [latestHex, false]);
+    if (!latestBlock?.hash) throw new Error("Cannot verify Anvil head before state persistence");
+    if (blockArchive) {
+      const archiveStatus = blockArchive.getStatus();
+      if (archiveStatus.lastArchivedNumber !== Number(BigInt(latestHex)) ||
+          archiveStatus.lastArchivedHash?.toLowerCase() !== latestBlock.hash.toLowerCase()) {
+        throw new Error("ARCHIVE_HEAD_MISMATCH: refusing to persist a state that does not match the durable archive");
+      }
+    }
+
+    // anvil_dumpState returns a hex payload for anvil_loadState, not the CLI --state JSON file.
+    // Keep it in a dedicated file; the manual backup remains a migration-compatible wrapper.
+    await persistAnvilRpcState(RPC_STATE_FILE, state);
+
+    const manualTmp = `${MANUAL_SNAPSHOT_FILE}.tmp`;
+    const manualFd = fs.openSync(manualTmp, "w", 0o600);
+    try {
+      fs.writeFileSync(manualFd, JSON.stringify({
+        state,
+        savedAt: new Date().toISOString(),
+        blockNumber: latestHex,
+        blockHash: latestBlock.hash
+      }, null, 2) + "\n");
+      fs.fsyncSync(manualFd);
+    } finally {
+      fs.closeSync(manualFd);
+    }
+    fs.renameSync(manualTmp, MANUAL_SNAPSHOT_FILE);
+    console.log(`ANVIL_STATE_PERSISTED block=${Number(BigInt(latestHex))} hash=${latestBlock.hash} file=${RPC_STATE_FILE}`);
   } catch (e) {
-    console.error("MANUAL_SNAPSHOT_SAVE_FAILED:", e.message);
+    console.error("ANVIL_STATE_PERSIST_FAILED:", e.message);
+    process.exitCode = 1;
   }
-  if (server) server.close();
-  if (anvil && !anvil.killed) anvil.kill("SIGTERM");
-  setTimeout(() => process.exit(0), 1500).unref();
+
+  // Let Anvil complete its own --state shutdown flush before the parent exits.
+  if (anvil && !anvil.killed) {
+    await new Promise(resolve => {
+      const timeout = setTimeout(() => {
+        console.error("ANVIL_SHUTDOWN_TIMEOUT: child did not exit within 15 seconds");
+        resolve();
+      }, 15000);
+      anvil.once("exit", () => { clearTimeout(timeout); resolve(); });
+      anvil.kill("SIGTERM");
+    });
+  }
+  process.exit(process.exitCode || 0);
 }
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 process.on("SIGINT", () => shutdown("SIGINT"));
