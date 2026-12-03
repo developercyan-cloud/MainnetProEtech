@@ -10,7 +10,7 @@ ENV PATH="/root/.foundry/bin:${PATH}"
 ENV FOUNDRY_VERSION=v1.10.1
 WORKDIR /app
 
-COPY package.json package-lock.json* ./
+COPY package.json ./
 RUN npm install --omit=dev
 
 COPY server.js ./server.js
