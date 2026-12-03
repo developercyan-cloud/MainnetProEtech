@@ -9,6 +9,7 @@ on:
   pull_request:
     branches:
       - main
+      - fix/pin-original-fork-block
 
 jobs:
   test:

@@ -63,3 +63,33 @@ test("rejects invalid persisted fork block numbers", () => {
     forkBlockNumber: -1
   }), /ANVIL_FORK_BLOCK_INVALID/);
 });
+
+test("includes bounded upstream RPC throttling while preserving pinned fork settings", () => {
+  const args = buildAnvilArgs({
+    forkUrl: "https://rpc.example",
+    chainId: 1,
+    host: "127.0.0.1",
+    port: 8545,
+    stateFile: "/data/anvil-state.json",
+    forkBlockNumber: 26546145,
+    forkCups: 50,
+    forkRetries: 10,
+    forkRetryBackoffMs: 2000
+  });
+  assert.equal(args[args.indexOf("--compute-units-per-second") + 1], "50");
+  assert.equal(args[args.indexOf("--retries") + 1], "10");
+  assert.equal(args[args.indexOf("--fork-retry-backoff") + 1], "2000");
+  assert.equal(args[args.indexOf("--fork-block-number") + 1], "26546145");
+  assert.equal(args[args.indexOf("--chain-id") + 1], "1");
+});
+
+test("rejects invalid RPC throttle settings", () => {
+  assert.throws(() => buildAnvilArgs({
+    forkUrl: "https://rpc.example",
+    chainId: 1,
+    host: "127.0.0.1",
+    port: 8545,
+    stateFile: "/data/anvil-state.json",
+    forkCups: 0
+  }), /ANVIL_FORK_THROTTLE_INVALID/);
+});

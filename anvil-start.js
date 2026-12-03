@@ -16,10 +16,19 @@ export function buildAnvilArgs({
   port,
   stateFile,
   forkBlockNumber = null,
-  hardfork = "prague"
+  hardfork = "prague",
+  forkCups = Number(process.env.ANVIL_FORK_CUPS || 50),
+  forkRetries = Number(process.env.ANVIL_FORK_RETRIES || 10),
+  forkRetryBackoffMs = Number(process.env.ANVIL_FORK_RETRY_BACKOFF_MS || 2000)
 }) {
   if (typeof hardfork !== "string" || !/^[a-z][a-z0-9_-]*$/i.test(hardfork)) {
     throw new Error("ANVIL_HARDFORK_INVALID: expected a named Foundry hardfork");
+  }
+
+  if (!Number.isFinite(forkCups) || forkCups <= 0 ||
+      !Number.isInteger(forkRetries) || forkRetries < 0 ||
+      !Number.isFinite(forkRetryBackoffMs) || forkRetryBackoffMs < 0) {
+    throw new Error("ANVIL_FORK_THROTTLE_INVALID: check ANVIL_FORK_CUPS, ANVIL_FORK_RETRIES and ANVIL_FORK_RETRY_BACKOFF_MS");
   }
 
   const args = [
@@ -30,6 +39,9 @@ export function buildAnvilArgs({
     "--port", String(port),
     "--state", stateFile,
     "--state-interval", "1",
+    "--compute-units-per-second", String(forkCups),
+    "--retries", String(forkRetries),
+    "--fork-retry-backoff", String(forkRetryBackoffMs),
     "--preserve-historical-states",
     "--silent"
   ];
