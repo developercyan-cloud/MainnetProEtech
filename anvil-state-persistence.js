@@ -51,11 +51,48 @@ export async function persistAnvilRpcState(filePath, state) {
   await atomicWrite(filePath, state);
 }
 
+async function verifyLoadedSnapshot({ rpc, archive, source }) {
+  const activeHex = await rpc("eth_blockNumber");
+  const activeNumber = Number(BigInt(activeHex));
+  const activeBlock = await rpc("eth_getBlockByNumber", [activeHex, false]);
+  const activeHash = activeBlock?.hash?.toLowerCase() || null;
+
+  if (archive?.lastArchivedNumber === null || archive?.lastArchivedNumber === undefined) {
+    return { activeNumber, activeHash };
+  }
+
+  const archivedNumber = archive.lastArchivedNumber;
+  if (activeNumber < archivedNumber) {
+    const archivedRecord = archive.recordsByNumber?.get(archivedNumber);
+    const archivedParentHash = archivedRecord?.block?.parentHash?.toLowerCase() || null;
+    const relationship = activeHash && archivedParentHash && activeHash === archivedParentHash
+      ? "active_is_archived_parent"
+      : "active_not_archived_parent";
+    throw new Error(
+      `ANVIL_RESTORE_BEHIND_ARCHIVE: active=${activeNumber} archived=${archivedNumber} ` +
+      `activeHash=${activeHash || "unavailable"} archivedHash=${String(archive.lastArchivedHash || "unavailable").toLowerCase()} ` +
+      `archivedParentHash=${archivedParentHash || "unavailable"} relationship=${relationship} source=${source}`
+    );
+  }
+
+  const archivedBlock = await rpc("eth_getBlockByNumber", ["0x" + archivedNumber.toString(16), false]);
+  if (!archivedBlock?.hash ||
+      archivedBlock.hash.toLowerCase() !== String(archive.lastArchivedHash).toLowerCase()) {
+    throw new Error(
+      `ANVIL_RESTORE_DIVERGENCE: source=${source} active=${activeNumber} ` +
+      `restored block does not match archived block ${archivedNumber}`
+    );
+  }
+  return { activeNumber, activeHash, archivedNumber, archivedHash: archivedBlock.hash.toLowerCase() };
+}
+
 /**
- * Prefer a legacy/manual snapshot only when its persisted block metadata proves
- * it is exactly the archive tip. This avoids loading a stale RPC dump over a
- * newer snapshot already present on disk. Unknown-age snapshots are never
- * assumed to be newer; the active chain is still checked against the archive.
+ * Snapshot files without block metadata are treated as untrusted candidates,
+ * not discarded. Probe each candidate in memory and accept it only if Anvil
+ * can prove that its archived-tip block hash matches the append-only archive.
+ * A failed candidate is followed by the next snapshot; the RPC snapshot is
+ * restored last on total failure so startup never leaves an unverified manual
+ * snapshot active.
  */
 export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, archive }) {
   const rpcSnapshot = readSnapshot(filePath, false);
@@ -67,54 +104,52 @@ export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, arch
     legacySnapshot?.blockNumber === archive.lastArchivedNumber &&
     legacySnapshot?.blockHash === String(archive.lastArchivedHash || "").toLowerCase();
 
-  let selected = null;
-  let source = null;
-  if (legacyMatchesArchive) {
-    selected = legacySnapshot;
-    source = legacyFilePath;
-  } else if (rpcSnapshot) {
-    selected = rpcSnapshot;
-    source = filePath;
-  } else if (legacySnapshot) {
-    selected = legacySnapshot;
-    source = legacyFilePath;
+  const candidates = [];
+  const add = (snapshot, source) => {
+    if (snapshot && !candidates.some(candidate => candidate.source === source)) {
+      candidates.push({ snapshot, source });
+    }
+  };
+
+  if (hasArchive) {
+    if (legacyMatchesArchive) add(legacySnapshot, legacyFilePath);
+    // Legacy dumps predate metadata. Test their actual restored block hash
+    // instead of assuming they are stale or trusting their savedAt timestamp.
+    if (legacySnapshot && !legacyMatchesArchive) add(legacySnapshot, legacyFilePath);
+    add(rpcSnapshot, filePath);
+  } else {
+    add(rpcSnapshot, filePath);
+    add(legacySnapshot, legacyFilePath);
   }
 
-  if (!selected) {
+  if (!candidates.length) {
     if (hasArchive) {
       throw new Error("ANVIL_RPC_STATE_MISSING: archive exists but no restorable Anvil snapshot was found");
     }
     return { restored: false, source: null };
   }
 
-  await rpc("anvil_loadState", [selected.state]);
-
-  if (hasArchive) {
-    const archivedNumber = archive.lastArchivedNumber;
-    const activeHex = await rpc("eth_blockNumber");
-    const activeNumber = Number(BigInt(activeHex));
-    const activeBlock = await rpc("eth_getBlockByNumber", ["0x" + activeNumber.toString(16), false]);
-    const activeHash = activeBlock?.hash?.toLowerCase() || null;
-
-    if (activeNumber < archivedNumber) {
-      const archivedRecord = archive.recordsByNumber?.get(archivedNumber);
-      const archivedParentHash = archivedRecord?.block?.parentHash?.toLowerCase() || null;
-      const relationship = activeHash && archivedParentHash && activeHash === archivedParentHash
-        ? "active_is_archived_parent"
-        : "active_not_archived_parent";
-      throw new Error(
-        `ANVIL_RESTORE_BEHIND_ARCHIVE: active=${activeNumber} archived=${archivedNumber} ` +
-        `activeHash=${activeHash || "unavailable"} archivedHash=${String(archive.lastArchivedHash || "unavailable").toLowerCase()} ` +
-        `archivedParentHash=${archivedParentHash || "unavailable"} relationship=${relationship} source=${source}`
-      );
-    }
-
-    const archivedBlock = await rpc("eth_getBlockByNumber", ["0x" + archivedNumber.toString(16), false]);
-    if (!archivedBlock?.hash ||
-        archivedBlock.hash.toLowerCase() !== String(archive.lastArchivedHash).toLowerCase()) {
-      throw new Error(`ANVIL_RESTORE_DIVERGENCE: restored state does not match archived block ${archivedNumber}`);
+  const failures = [];
+  for (const candidate of candidates) {
+    try {
+      await rpc("anvil_loadState", [candidate.snapshot.state]);
+      const verified = await verifyLoadedSnapshot({
+        rpc, archive: hasArchive ? archive : null, source: candidate.source
+      });
+      return { restored: true, source: candidate.source, ...verified };
+    } catch (err) {
+      failures.push(String(err?.message || err));
     }
   }
 
-  return { restored: true, source };
+  // Leave the known RPC snapshot active after failed probes. Do not write or
+  // mutate any persistent file while testing candidate snapshots.
+  if (rpcSnapshot && candidates[candidates.length - 1]?.source !== filePath) {
+    try { await rpc("anvil_loadState", [rpcSnapshot.state]); }
+    catch (err) {
+      failures.push(`ANVIL_RPC_STATE_ROLLBACK_FAILED: ${err.message}`);
+    }
+  }
+
+  throw new Error(`ANVIL_RECOVERY_NO_VERIFIED_SNAPSHOT: ${failures.join(" || ")}`);
 }
