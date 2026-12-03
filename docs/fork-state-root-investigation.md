@@ -90,3 +90,26 @@ Source references:
 - [Alloy Trie v0.9.0 proof verifier](https://github.com/alloy-rs/trie/blob/v0.9.0/src/proof/verify.rs)
 - [Alloy Trie v0.9.0 HashBuilder](https://github.com/alloy-rs/trie/blob/v0.9.0/src/hash_builder/mod.rs)
 - [Alloy Trie v0.9.0 proof module](https://github.com/alloy-rs/trie/blob/v0.9.0/src/proof/mod.rs)
+
+
+## Concrete sparse-frontier path found in Alloy Trie v0.9.0
+
+A closer review of the exact Alloy version used by Foundry confirms a useful primitive that was not established in the earlier pass:
+
+- `DecodedProofNodes` decodes and merges proof nodes by nibble path, and can return nodes in sorted path order.
+- `HashBuilder::add_branch(path, hash, stored_in_database)` can insert an opaque subtree hash at a nibble path.
+- `HashBuilder::add_leaf(path, value)` inserts a changed or unchanged terminal leaf.
+- `HashBuilder` requires strictly increasing nibble-path order (except its special empty-root case).
+
+This suggests a concrete implementation shape: verify every remote account proof against the pinned parent root; merge the decoded proof nodes; derive a minimal, non-overlapping frontier of sibling subtree hashes around the set of changed account keys; then feed the sorted frontier and changed account RLP leaves into a HashBuilder. A parallel process is required inside each changed account's storage trie, using the account's authenticated storage root.
+
+Important unresolved correctness conditions:
+1. The frontier extraction must not include both an ancestor and descendant subtree.
+2. Embedded RLP nodes and hashed child references must be distinguished correctly.
+3. Exclusion proofs must support account creation; deletion must collapse extension/branch paths correctly.
+4. Account RLP must use post-execution nonce, balance, storage root, and code hash.
+5. Storage updates must be applied before encoding the changed account leaf.
+6. All changed keys in a block must be handled together, including multiple writes to the same account/slot and reverted transactions.
+7. The resulting root must be compared against an independent full-trie rebuild for deterministic fixtures.
+
+This is now a specific, testable sparse-frontier algorithm hypothesis, not a claim that Alloy already implements the updater. No production or Anvil runtime code is changed by this note.
