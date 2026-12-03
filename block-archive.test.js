@@ -44,12 +44,40 @@ test("persists the fork-head baseline across restart and archives later transact
     f.setLatest(17);
     await restarted.pollOnce();
     const status = restarted.getStatus();
-    assert.equal(status.archivedBlocks, 1);
+    assert.equal(status.archivedBlocks, 2);
     assert.equal(status.archivedTransactions, 1);
     const reloaded = new BlockArchive({ dataDir: dir, rpc: f.rpc });
-    assert.equal(reloaded.getStatus().archivedBlocks, 1);
+    assert.equal(reloaded.getStatus().archivedBlocks, 2);
     assert.equal(reloaded.getStatus().archivedTransactions, 1);
     assert.equal(reloaded.recordsByNumber.get(17).receipts[0].transactionHash, f.tx.hash);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("serves the persisted fork-head baseline after Anvil loses its historical block", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-archive-"));
+  try {
+    const f = fixtureRpc();
+    const first = new BlockArchive({ dataDir: dir, rpc: f.rpc });
+    await first.pollOnce();
+    const baseline = first.getArchivedRpcResult("eth_getBlockByNumber", ["0x10", false]);
+    assert.equal(baseline.handled, true);
+    assert.equal(baseline.result.hash, hash(16));
+
+    // Simulate a restart where Anvil can no longer serve the baseline block.
+    const originalRpc = f.rpc;
+    const restartedRpc = async (method, params = []) => {
+      if (method === "eth_getBlockByNumber" && Number(BigInt(params[0])) === 16) return null;
+      return originalRpc(method, params);
+    };
+    const restarted = new BlockArchive({ dataDir: dir, rpc: restartedRpc });
+    f.setLatest(17);
+    await restarted.pollOnce();
+    const recovered = restarted.getArchivedRpcResult("eth_getBlockByNumber", ["0x10", false]);
+    assert.equal(recovered.handled, true);
+    assert.equal(recovered.result.hash, hash(16));
+    assert.equal(restarted.getStatus().archivedBlocks, 2);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
