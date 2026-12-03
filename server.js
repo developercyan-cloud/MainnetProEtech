@@ -8,7 +8,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { BlockArchive } from "./block-archive.js";
 import { processRpcBatch, MAX_RPC_BATCH_ITEMS } from "./rpc-batch.js";
-import { persistAnvilStateFile } from "./anvil-state-persistence.js";
+import { persistAnvilRpcState, restoreAnvilRpcState } from "./anvil-state-persistence.js";
 
 const PORT = Number(process.env.PORT || 3000);
 const ANVIL_HOST = process.env.ANVIL_HOST || "127.0.0.1";
@@ -17,6 +17,7 @@ const CHAIN_ID = Number(process.env.CHAIN_ID || 31337);
 const DATA_DIR = process.env.DATA_DIR || "/data";
 const STATE_FILE = path.join(DATA_DIR, "anvil-state.json");
 const MANUAL_SNAPSHOT_FILE = path.join(DATA_DIR, "manual-anvil-dump.json");
+const RPC_STATE_FILE = path.join(DATA_DIR, "anvil-rpc-state.hex");
 const TRANSFER_LOG_FILE = path.join(DATA_DIR, "usdt-transfer-audit.jsonl");
 const FORK_URL = process.env.ETHEREUM_RPC_URL;
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN;
@@ -687,6 +688,15 @@ async function main() {
   startAnvil();
   await waitForAnvil();
   blockArchive = new BlockArchive({ dataDir: DATA_DIR, rpc, pollMs: Number(process.env.BLOCK_ARCHIVE_POLL_MS || 1000) });
+  // Restore the exact Anvil RPC snapshot before comparing the active head with
+  // the append-only archive. Migrate the previous manual snapshot if necessary.
+  const restored = await restoreAnvilRpcState({
+    filePath: RPC_STATE_FILE,
+    legacyFilePath: MANUAL_SNAPSHOT_FILE,
+    rpc,
+    archive: blockArchive
+  });
+  if (restored.restored) console.log(`ANVIL_STATE_RESTORED source=${restored.source}`);
   // Establish the baseline or catch up any blocks mined since the last poll
   // before exposing RPC to Blockscout or wallets.
   await blockArchive.pollOnce();
@@ -731,7 +741,7 @@ async function shutdown(signal) {
 
     // anvil_dumpState returns the SerializableState payload accepted by Anvil --state.
     // Store it directly at STATE_FILE; the manual backup intentionally has a wrapper.
-    await persistAnvilStateFile(STATE_FILE, state);
+    await persistAnvilRpcState(RPC_STATE_FILE, state);
 
     const manualTmp = `${MANUAL_SNAPSHOT_FILE}.tmp`;
     const manualFd = fs.openSync(manualTmp, "w", 0o600);
@@ -747,7 +757,7 @@ async function shutdown(signal) {
       fs.closeSync(manualFd);
     }
     fs.renameSync(manualTmp, MANUAL_SNAPSHOT_FILE);
-    console.log(`ANVIL_STATE_PERSISTED block=${Number(BigInt(latestHex))} hash=${latestBlock.hash} file=${STATE_FILE}`);
+    console.log(`ANVIL_STATE_PERSISTED block=${Number(BigInt(latestHex))} hash=${latestBlock.hash} file=${RPC_STATE_FILE}`);
   } catch (e) {
     console.error("ANVIL_STATE_PERSIST_FAILED:", e.message);
     process.exitCode = 1;
