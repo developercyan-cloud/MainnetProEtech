@@ -3,29 +3,75 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { persistAnvilStateFile } from "./anvil-state-persistence.js";
+import { persistAnvilRpcState, restoreAnvilRpcState } from "./anvil-state-persistence.js";
 
-test("writes the raw Anvil SerializableState payload atomically", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-state-"));
+test("persists the exact hex string returned by anvil_dumpState", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rpc-state-"));
   try {
-    const target = path.join(dir, "anvil-state.json");
-    const state = { blockNumber: "0x10", blockHash: "0x" + "1".repeat(64), accounts: {} };
-    await persistAnvilStateFile(target, state);
-    assert.deepEqual(JSON.parse(fs.readFileSync(target, "utf8")), state);
+    const target = path.join(dir, "anvil-rpc-state.hex");
+    const state = "0x1234abcd";
+    await persistAnvilRpcState(target, state);
+    assert.equal(fs.readFileSync(target, "utf8").trim(), state);
     assert.equal(fs.existsSync(target + ".tmp"), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("does not overwrite the last good state with an invalid dump", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-state-"));
+test("does not overwrite a good snapshot with an invalid dump", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rpc-state-"));
   try {
-    const target = path.join(dir, "anvil-state.json");
-    const previous = { blockNumber: "0x10", accounts: {} };
-    fs.writeFileSync(target, JSON.stringify(previous));
-    await assert.rejects(() => persistAnvilStateFile(target, null), /ANVIL_STATE_INVALID/);
-    assert.deepEqual(JSON.parse(fs.readFileSync(target, "utf8")), previous);
+    const target = path.join(dir, "anvil-rpc-state.hex");
+    fs.writeFileSync(target, "0x1234");
+    await assert.rejects(() => persistAnvilRpcState(target, { invalid: true }), /ANVIL_RPC_STATE_INVALID/);
+    assert.equal(fs.readFileSync(target, "utf8").trim(), "0x1234");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("restores legacy manual snapshot and verifies exact archived block hash", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rpc-state-"));
+  try {
+    const legacy = path.join(dir, "manual-anvil-dump.json");
+    fs.writeFileSync(legacy, JSON.stringify({ state: "0xaabbcc", savedAt: new Date().toISOString() }));
+    const calls = [];
+    const archive = { lastArchivedNumber: 99, lastArchivedHash: "0x" + "a".repeat(64) };
+    const rpc = async (method, params) => {
+      calls.push([method, params]);
+      if (method === "anvil_loadState") return true;
+      if (method === "eth_blockNumber") return "0x63";
+      if (method === "eth_getBlockByNumber") return { hash: archive.lastArchivedHash };
+      throw new Error("Unexpected RPC method " + method);
+    };
+    const result = await restoreAnvilRpcState({
+      filePath: path.join(dir, "missing.hex"),
+      legacyFilePath: legacy,
+      rpc,
+      archive
+    });
+    assert.equal(result.restored, true);
+    assert.equal(result.source, legacy);
+    assert.equal(calls[0][0], "anvil_loadState");
+    assert.equal(calls[0][1][0], "0xaabbcc");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fails closed when restored state diverges from the archive", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rpc-state-"));
+  try {
+    const target = path.join(dir, "state.hex");
+    fs.writeFileSync(target, "0x1234");
+    const archive = { lastArchivedNumber: 99, lastArchivedHash: "0x" + "a".repeat(64) };
+    const rpc = async method => {
+      if (method === "anvil_loadState") return true;
+      if (method === "eth_blockNumber") return "0x63";
+      if (method === "eth_getBlockByNumber") return { hash: "0x" + "b".repeat(64) };
+      throw new Error("Unexpected RPC method " + method);
+    };
+    await assert.rejects(() => restoreAnvilRpcState({ filePath: target, rpc, archive }), /ANVIL_RESTORE_DIVERGENCE/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
