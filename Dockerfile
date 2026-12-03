@@ -13,13 +13,15 @@ COPY package.json package-lock.json* ./
 RUN npm install --omit=dev
 
 COPY server.js ./server.js
+COPY block-archive.js ./block-archive.js
+COPY rpc-batch.js ./rpc-batch.js
 COPY README.md ./README.md
 
 ENV NODE_ENV=production
 ENV PORT=3000
 ENV ANVIL_HOST=127.0.0.1
 ENV ANVIL_PORT=8545
-ENV CHAIN_ID=31337
+ENV CHAIN_ID=1
 ENV DATA_DIR=/data
 
 EXPOSE 3000
