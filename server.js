@@ -78,6 +78,8 @@ loadTransferAudit();
 
 let anvil;
 let blockArchive;
+let recoveryBlocked = false;
+let recoveryError = null;
 let shuttingDown = false;
 let transferInProgress = false;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -193,6 +195,9 @@ app.get("/", (_req, res) => res.json({
 }));
 
 app.get("/health", async (_req, res) => {
+  if (recoveryBlocked) {
+    return res.status(503).json({ ok: false, status: "recovery_blocked", error: recoveryError });
+  }
   try {
     const [chainId, blockNumber] = await Promise.all([
       rpc("eth_chainId"), rpc("eth_blockNumber")
@@ -211,6 +216,9 @@ app.get("/health", async (_req, res) => {
 });
 
 app.post("/rpc", publicLimiter, async (req, res) => {
+  if (recoveryBlocked) {
+    return res.status(503).json(rpcError(null, -32000, "Fork recovery is blocked; RPC is read-disabled to prevent indexing an unreconciled chain"));
+  }
   const payload = req.body;
   if (Array.isArray(payload)) {
     if (payload.length === 0) {
@@ -727,9 +735,11 @@ async function main() {
     diagnostics.restore = "ok";
     diagnostics.restoreSource = restored.source;
   } catch (err) {
+    recoveryBlocked = true;
+    recoveryError = String(err.message || err).slice(0, 500);
     diagnostics.restore = "blocked";
-    diagnostics.restoreError = String(err.message || err);
-    console.error("ANVIL_RECOVERY_BLOCKED:", diagnostics.restoreError);
+    diagnostics.restoreError = recoveryError;
+    console.error("ANVIL_RECOVERY_BLOCKED:", recoveryError);
   }
 
   const activeHex = await rpc("eth_blockNumber");
