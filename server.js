@@ -91,6 +91,7 @@ function startAnvil(forkBlockNumber = null) {
     stateFile: STATE_FILE,
     forkBlockNumber
   });
+  console.log(`Anvil fork throttle: ${process.env.ANVIL_FORK_CUPS || 50} compute units/sec, ${process.env.ANVIL_FORK_RETRIES || 10} retries, ${process.env.ANVIL_FORK_RETRY_BACKOFF_MS || 2000}ms initial backoff; chain ID ${CHAIN_ID}`);
   if (forkBlockNumber !== null && forkBlockNumber !== undefined) {
     console.log(`ANVIL_FORK_BLOCK_PINNED block=${forkBlockNumber}`);
   } else {
