@@ -216,9 +216,8 @@ app.get("/health", async (_req, res) => {
 });
 
 app.post("/rpc", publicLimiter, async (req, res) => {
-  if (recoveryBlocked) {
-    return res.status(503).json(rpcError(null, -32000, "Fork recovery is blocked; RPC is read-disabled to prevent indexing an unreconciled chain"));
-  }
+  // During blocked recovery, expose only read-only RPC backed by the durable archive
+  // and current Anvil state. Never accept transaction submissions until recovery clears.
   const payload = req.body;
   if (Array.isArray(payload)) {
     if (payload.length === 0) {
@@ -246,6 +245,10 @@ async function handlePublicRpcItem(item) {
   if (!PUBLIC_METHODS.has(item.method)) {
     return item.id === undefined ? null :
       rpcError(item.id, -32601, "Method is not available through the public RPC gateway");
+  }
+  if (recoveryBlocked && item.method === "eth_sendRawTransaction") {
+    return item.id === undefined ? null :
+      rpcError(item.id, -32000, "Fork recovery is blocked; transaction submission is disabled until state and archive are reconciled");
   }
   try {
     let result;
