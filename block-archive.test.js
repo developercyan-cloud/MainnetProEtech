@@ -164,6 +164,18 @@ test("serves archived blocks, transactions, receipts and logs through RPC fallba
     f.setLatest(17);
     await archive.pollOnce();
 
+    const head = archive.getArchivedRpcResult("eth_blockNumber", []);
+    assert.equal(head.handled, true);
+    assert.equal(head.result, "0x11");
+
+    const latest = archive.getArchivedRpcResult("eth_getBlockByNumber", ["latest", false]);
+    assert.equal(latest.handled, true);
+    assert.equal(latest.result.hash, f.block.hash);
+
+    const pending = archive.getArchivedRpcResult("eth_getBlockByNumber", ["pending", false]);
+    assert.equal(pending.handled, true);
+    assert.equal(pending.result.hash, f.block.hash);
+
     const block = archive.getArchivedRpcResult("eth_getBlockByNumber", ["0x11", false]);
     assert.equal(block.handled, true);
     assert.deepEqual(block.result.transactions, [f.tx.hash]);
