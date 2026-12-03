@@ -739,8 +739,8 @@ async function shutdown(signal) {
       }
     }
 
-    // anvil_dumpState returns the SerializableState payload accepted by Anvil --state.
-    // Store it directly at STATE_FILE; the manual backup intentionally has a wrapper.
+    // anvil_dumpState returns a hex payload for anvil_loadState, not the CLI --state JSON file.
+    // Keep it in a dedicated file; the manual backup remains a migration-compatible wrapper.
     await persistAnvilRpcState(RPC_STATE_FILE, state);
 
     const manualTmp = `${MANUAL_SNAPSHOT_FILE}.tmp`;
