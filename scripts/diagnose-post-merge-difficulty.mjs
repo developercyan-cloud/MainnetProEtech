@@ -1,0 +1,88 @@
+#!/usr/bin/env node
+/**
+ * Read-only diagnostic for oversized post-Merge block difficulty.
+ *
+ * Usage:
+ *   RPC_URL="https://.../rpc" BLOCK_HASH="0x..." node scripts/diagnose-post-merge-difficulty.mjs
+ *
+ * This script never submits transactions or changes node state.
+ */
+
+const rpcUrl = process.env.RPC_URL;
+const blockHash = process.env.BLOCK_HASH;
+
+if (!rpcUrl || !blockHash || !/^0x[0-9a-fA-F]{64}$/.test(blockHash)) {
+  console.error("Usage: RPC_URL=<rpc-url> BLOCK_HASH=<32-byte-hash> node scripts/diagnose-post-merge-difficulty.mjs");
+  process.exit(2);
+}
+
+let nextId = 1;
+async function rpc(method, params = []) {
+  const response = await fetch(rpcUrl, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: nextId++, method, params }),
+    signal: AbortSignal.timeout(15000)
+  });
+  if (!response.ok) throw new Error(`${method}: HTTP ${response.status}`);
+  const payload = await response.json();
+  if (payload.error) throw new Error(`${method}: ${payload.error.message}`);
+  return payload.result;
+}
+
+function asBigInt(value) {
+  if (typeof value !== "string" || !/^0x[0-9a-f]+$/i.test(value)) {
+    throw new Error(`Invalid hex quantity: ${String(value)}`);
+  }
+  return BigInt(value);
+}
+
+try {
+  const [clientVersion, chainId, block] = await Promise.all([
+    rpc("web3_clientVersion"),
+    rpc("eth_chainId"),
+    rpc("eth_getBlockByHash", [blockHash, false])
+  ]);
+
+  if (!block) throw new Error("Target block was not found by hash.");
+  const parent = await rpc("eth_getBlockByHash", [block.parentHash, false]);
+  if (!parent) throw new Error("Parent block was not found by hash.");
+
+  const difficulty = asBigInt(block.difficulty);
+  const parentMixHash = parent.mixHash?.toLowerCase() ?? null;
+  const postMergeDifficultyIsZero = difficulty === 0n;
+  const matchesParentMixHash = block.difficulty.toLowerCase() === parentMixHash;
+
+  const report = {
+    clientVersion,
+    chainId: Number(asBigInt(chainId)),
+    block: {
+      number: Number(asBigInt(block.number)),
+      hash: block.hash,
+      parentHash: block.parentHash,
+      difficulty: block.difficulty,
+      difficultyHexLength: block.difficulty.length - 2,
+      mixHash: block.mixHash,
+      totalDifficulty: block.totalDifficulty
+    },
+    parent: {
+      number: Number(asBigInt(parent.number)),
+      hash: parent.hash,
+      difficulty: parent.difficulty,
+      mixHash: parent.mixHash
+    },
+    checks: {
+      returnedHashMatchesRequested: block.hash.toLowerCase() === blockHash.toLowerCase(),
+      postMergeDifficultyIsZero,
+      difficultyEqualsParentMixHash: matchesParentMixHash
+    }
+  };
+
+  console.log(JSON.stringify(report, null, 2));
+  if (!report.checks.returnedHashMatchesRequested || !postMergeDifficultyIsZero) {
+    process.exitCode = 1;
+  }
+} catch (error) {
+  console.error("DIAGNOSTIC_ERROR:", error.message);
+  process.exitCode = 1;
+}
