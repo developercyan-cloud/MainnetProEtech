@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { BlockArchive } from "./block-archive.js";
+import { processRpcBatch, MAX_RPC_BATCH_ITEMS } from "./rpc-batch.js";
 
 const PORT = Number(process.env.PORT || 3000);
 const ANVIL_HOST = process.env.ANVIL_HOST || "127.0.0.1";
@@ -205,12 +206,21 @@ app.get("/health", async (_req, res) => {
 app.post("/rpc", publicLimiter, async (req, res) => {
   const payload = req.body;
   if (Array.isArray(payload)) {
-    if (payload.length > 20) return res.status(400).json(rpcError(null, -32600, "Batch too large"));
-    const results = [];
-    for (const item of payload) {
-      results.push(await handlePublicRpcItem(item));
+    if (payload.length === 0) {
+      return res.status(400).json(rpcError(null, -32600, "An empty JSON-RPC batch is invalid"));
     }
-    return res.json(results);
+    if (payload.length > MAX_RPC_BATCH_ITEMS) {
+      return res.status(400).json(rpcError(null, -32600,
+        `Batch too large; maximum is ${MAX_RPC_BATCH_ITEMS} requests`));
+    }
+    try {
+      const results = await processRpcBatch(payload, handlePublicRpcItem);
+      if (results.length === 0) return res.status(204).end();
+      return res.json(results);
+    } catch (err) {
+      console.error("RPC_BATCH_PROCESSING_ERROR:", err.message);
+      return res.status(500).json(rpcError(null, -32603, "Batch processing failed"));
+    }
   }
   const result = await handlePublicRpcItem(payload);
   res.json(result);
@@ -219,36 +229,66 @@ app.post("/rpc", publicLimiter, async (req, res) => {
 async function handlePublicRpcItem(item) {
   if (!validRpcPayload(item)) return rpcError(item?.id, -32600, "Invalid JSON-RPC request");
   if (!PUBLIC_METHODS.has(item.method)) {
-    return rpcError(item.id, -32601, "Method is not available through the public RPC gateway");
+    return item.id === undefined ? null :
+      rpcError(item.id, -32601, "Method is not available through the public RPC gateway");
   }
   try {
     let result;
     if (item.method === "eth_getLogs" && blockArchive) {
       const filter = { ...(item.params?.[0] || {}) };
       const archived = blockArchive.getArchivedRpcResult(item.method, [filter]);
-      let liveFilter = filter;
       const archiveEnd = blockArchive.lastArchivedNumber;
+      const baseline = blockArchive.baselineNumber;
       const toNumber = value => {
         if (value === undefined || value === null || value === "latest" || value === "pending") return null;
         if (value === "earliest") return 0;
         try { return Number(BigInt(value)); } catch { return null; }
       };
-      if (filter.blockHash && blockArchive.recordsByHash.has(String(filter.blockHash).toLowerCase())) {
-        liveFilter = null;
-      } else if (archiveEnd !== null) {
-        const from = toNumber(filter.fromBlock ?? "0x0");
-        const to = toNumber(filter.toBlock);
-        if (from !== null && from <= archiveEnd) {
-          if (to !== null && to <= archiveEnd) {
-            liveFilter = null;
-          } else {
-            liveFilter = { ...filter, fromBlock: "0x" + (archiveEnd + 1).toString(16) };
-          }
+      const liveResults = [];
+      const runLiveRange = async (from, to) => {
+        if (from !== null && to !== null && to < from) return;
+        const range = { ...filter };
+        delete range.blockHash;
+        if (from !== null) range.fromBlock = "0x" + from.toString(16);
+        if (to !== null) range.toBlock = "0x" + to.toString(16);
+        const logs = await rpc(item.method, [range]);
+        if (Array.isArray(logs)) liveResults.push(...logs);
+      };
+
+      if (filter.blockHash) {
+        if (!blockArchive.recordsByHash.has(String(filter.blockHash).toLowerCase())) {
+          const logs = await rpc(item.method, [filter]);
+          if (Array.isArray(logs)) liveResults.push(...logs);
         }
+      } else if (archiveEnd !== null && baseline !== null) {
+        const requestedFrom = filter.fromBlock === undefined
+          ? 0
+          : (toNumber(filter.fromBlock) ?? (filter.fromBlock === "latest" ? archiveEnd : archiveEnd + 1));
+        const requestedTo = toNumber(filter.toBlock);
+        // The archive starts AFTER the baseline. Preserve upstream fork logs
+        // before the baseline, use the durable archive for locally mined blocks,
+        // and query Anvil only for the unarchived live tail.
+        if (requestedFrom <= baseline) {
+          await runLiveRange(requestedFrom, Math.min(requestedTo ?? baseline, baseline));
+        }
+        const archiveFrom = Math.max(requestedFrom, baseline + 1);
+        const archiveTo = Math.min(requestedTo ?? archiveEnd, archiveEnd);
+        const archivedRange = archiveFrom <= archiveTo
+          ? blockArchive.getArchivedRpcResult(item.method, [{
+              ...filter,
+              fromBlock: "0x" + archiveFrom.toString(16),
+              toBlock: "0x" + archiveTo.toString(16)
+            }]).result || []
+          : [];
+        if (requestedTo === null || requestedTo > archiveEnd) {
+          await runLiveRange(Math.max(requestedFrom, archiveEnd + 1), requestedTo);
+        }
+        archived.result = archivedRange;
+      } else {
+        await runLiveRange(null, null);
       }
-      const live = liveFilter ? await rpc(item.method, [liveFilter]) : [];
       const merged = new Map();
-      for (const log of [...(archived.result || []), ...(live || [])]) {
+      for (const log of [...(archived.result || []), ...liveResults]) {
         const key = `${String(log.blockHash || "").toLowerCase()}:${String(log.logIndex || "").toLowerCase()}`;
         merged.set(key, log);
       }
@@ -261,9 +301,9 @@ async function handlePublicRpcItem(item) {
       const archived = blockArchive?.getArchivedRpcResult(item.method, item.params || []);
       result = archived?.handled ? archived.result : await rpc(item.method, item.params || []);
     }
-    return { jsonrpc: "2.0", id: item.id ?? null, result };
+    return item.id === undefined ? null : { jsonrpc: "2.0", id: item.id, result };
   } catch (err) {
-    return rpcError(item.id, -32000, String(err.message || "RPC request failed").slice(0, 300));
+    return item.id === undefined ? null : rpcError(item.id, -32000, String(err.message || "RPC request failed").slice(0, 300));
   }
 }
 

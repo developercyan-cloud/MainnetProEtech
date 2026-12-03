@@ -27,6 +27,16 @@ export class BlockArchive {
     fs.mkdirSync(dataDir, { recursive: true });
     this.loadMetadata();
     this.load();
+    // Recover metadata if the process stopped after the baseline JSONL record
+    // was fsynced but before the metadata rename completed.
+    if (this.baselineNumber === null && this.recordsByNumber.size > 0) {
+      const firstArchivedNumber = this.recordsByNumber.keys().next().value;
+      const firstRecord = this.recordsByNumber.get(firstArchivedNumber);
+      this.baselineNumber = firstArchivedNumber;
+      this.baselineHash = firstRecord.block.hash;
+      this.saveMetadata();
+      console.warn(`BLOCK_ARCHIVE_BASELINE_METADATA_RECOVERED block=${firstArchivedNumber}`);
+    }
   }
 
   loadMetadata() {
@@ -84,10 +94,6 @@ export class BlockArchive {
         const record = JSON.parse(line);
         this.indexRecord(record);
       } catch (err) {
-        if (i === lines.length - 1) {
-          console.warn("BLOCK_ARCHIVE_INCOMPLETE_TAIL_IGNORED");
-          break;
-        }
         throw new Error(`Block archive is corrupt at line ${i + 1}: ${err.message}`);
       }
     }
@@ -161,14 +167,17 @@ export class BlockArchive {
     const latestHex = await this.rpc("eth_blockNumber");
     const latest = Number(BigInt(latestHex));
     if (this.baselineNumber === null && this.lastArchivedNumber === null) {
-      // Start at the current fork head. The archive tracks blocks mined by this
-      // Anvil instance, not the upstream Ethereum history already supplied by the fork.
+      // Persist the fork-head block itself (including its transactions and receipts),
+      // not only its hash. This makes the archive independently able to answer
+      // lookups for the baseline if Anvil no longer serves that historical block
+      // after a restart. Earlier upstream fork history remains provided by the fork RPC.
       const baselineBlock = await this.rpc("eth_getBlockByNumber", [latestHex, false]);
       if (!baselineBlock?.hash) throw new Error(`Cannot read baseline block hash at ${latest}`);
       this.baselineNumber = latest;
       this.baselineHash = baselineBlock.hash;
+      await this.saveBlock(latest);
       this.saveMetadata();
-      console.log(`BLOCK_ARCHIVE_BASELINE block=${latest} hash=${baselineBlock.hash}`);
+      console.log(`BLOCK_ARCHIVE_BASELINE block=${latest} hash=${baselineBlock.hash} persisted=true`);
       return;
     }
     const cursor = this.lastArchivedNumber ?? this.baselineNumber;
