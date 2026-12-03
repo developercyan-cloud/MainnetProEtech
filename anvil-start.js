@@ -1,0 +1,57 @@
+/**
+ * Build deterministic Anvil startup arguments.
+ * When an archive already exists, its baseline is the original upstream fork
+ * point. Pinning that block prevents a restart from silently forking at a
+ * newer Mainnet head and placing archived local blocks behind the new fork.
+ *
+ * Mainnet is post-Merge. Explicitly selecting Prague prevents locally mined
+ * fork blocks from being built with pre-Merge PoW difficulty semantics.
+ * Prague is also consistent with the fork headers in this deployment
+ * (withdrawals, blob-gas fields and requestsHash).
+ */
+export function buildAnvilArgs({
+  forkUrl,
+  chainId,
+  host,
+  port,
+  stateFile,
+  forkBlockNumber = null,
+  hardfork = "prague",
+  forkCups = Number(process.env.ANVIL_FORK_CUPS || 50),
+  forkRetries = Number(process.env.ANVIL_FORK_RETRIES || 10),
+  forkRetryBackoffMs = Number(process.env.ANVIL_FORK_RETRY_BACKOFF_MS || 2000)
+}) {
+  if (typeof hardfork !== "string" || !/^[a-z][a-z0-9_-]*$/i.test(hardfork)) {
+    throw new Error("ANVIL_HARDFORK_INVALID: expected a named Foundry hardfork");
+  }
+
+  if (!Number.isFinite(forkCups) || forkCups <= 0 ||
+      !Number.isInteger(forkRetries) || forkRetries < 0 ||
+      !Number.isFinite(forkRetryBackoffMs) || forkRetryBackoffMs < 0) {
+    throw new Error("ANVIL_FORK_THROTTLE_INVALID: check ANVIL_FORK_CUPS, ANVIL_FORK_RETRIES and ANVIL_FORK_RETRY_BACKOFF_MS");
+  }
+
+  const args = [
+    "--fork-url", forkUrl,
+    "--chain-id", String(chainId),
+    "--hardfork", hardfork,
+    "--host", host,
+    "--port", String(port),
+    "--state", stateFile,
+    "--state-interval", "1",
+    "--compute-units-per-second", String(forkCups),
+    "--retries", String(forkRetries),
+    "--fork-retry-backoff", String(forkRetryBackoffMs),
+    "--preserve-historical-states",
+    "--silent"
+  ];
+
+  if (forkBlockNumber !== null && forkBlockNumber !== undefined) {
+    if (!Number.isSafeInteger(forkBlockNumber) || forkBlockNumber < 0) {
+      throw new Error("ANVIL_FORK_BLOCK_INVALID: expected a non-negative safe integer");
+    }
+    args.push("--fork-block-number", String(forkBlockNumber));
+  }
+
+  return args;
+}
