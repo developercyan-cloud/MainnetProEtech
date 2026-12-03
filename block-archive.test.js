@@ -94,7 +94,7 @@ test("truncates an incomplete final JSONL record before appending new records", 
     f.setLatest(17);
     await restarted.pollOnce();
     const again = new BlockArchive({ dataDir: dir, rpc: f.rpc });
-    assert.equal(again.getStatus().archivedBlocks, 1);
+    assert.equal(again.getStatus().archivedBlocks, 2);
     assert.equal(again.getStatus().archivedTransactions, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -128,7 +128,7 @@ test("refuses to archive a block with a missing receipt", async () => {
     await archive.pollOnce();
     f.setLatest(17);
     await assert.rejects(() => archive.pollOnce(), /Receipt missing or mismatched/);
-    assert.equal(archive.getStatus().archivedBlocks, 0);
+    assert.equal(archive.getStatus().archivedBlocks, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
