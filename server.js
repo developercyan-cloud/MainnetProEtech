@@ -11,6 +11,11 @@ const PORT = Number(process.env.PORT || 3000);
 const ANVIL_HOST = process.env.ANVIL_HOST || "127.0.0.1";
 const ANVIL_PORT = Number(process.env.ANVIL_PORT || 8545);
 const CHAIN_ID = Number(process.env.CHAIN_ID || 31337);
+// Keep fork reads below typical shared/free RPC provider budgets. Override only
+// after confirming the upstream provider's documented compute-unit allowance.
+const ANVIL_FORK_CUPS = Number(process.env.ANVIL_FORK_CUPS || 50);
+const ANVIL_FORK_RETRIES = Number(process.env.ANVIL_FORK_RETRIES || 10);
+const ANVIL_FORK_RETRY_BACKOFF_MS = Number(process.env.ANVIL_FORK_RETRY_BACKOFF_MS || 2000);
 const DATA_DIR = process.env.DATA_DIR || "/data";
 const STATE_FILE = path.join(DATA_DIR, "anvil-state.json");
 const MANUAL_SNAPSHOT_FILE = path.join(DATA_DIR, "manual-anvil-dump.json");
@@ -84,8 +89,12 @@ function startAnvil() {
     "--port", String(ANVIL_PORT),
     "--state", STATE_FILE,
     "--state-interval", "1",
+    "--compute-units-per-second", String(ANVIL_FORK_CUPS),
+    "--retries", String(ANVIL_FORK_RETRIES),
+    "--fork-retry-backoff", String(ANVIL_FORK_RETRY_BACKOFF_MS),
     "--silent"
   ];
+  console.log(`Anvil fork throttle: ${ANVIL_FORK_CUPS} compute units/sec, ${ANVIL_FORK_RETRIES} retries, ${ANVIL_FORK_RETRY_BACKOFF_MS}ms initial backoff; chain ID ${CHAIN_ID}`);
   anvil = spawn("anvil", args, { stdio: ["ignore", "inherit", "inherit"] });
   anvil.on("exit", (code, signal) => {
     console.error(`Anvil exited (code=${code}, signal=${signal})`);
