@@ -19,16 +19,22 @@ const blockRecord = (number, parentHash, txs = []) => {
   }));
   return { block: { number: "0x" + number.toString(16), hash: blockHash, parentHash, transactions }, receipts };
 };
+const makeArchive = records => {
+  const first = records[0];
+  const last = records[records.length - 1];
+  const baselineNumber = Number(BigInt(first.block.number));
+  const lastArchivedNumber = Number(BigInt(last.block.number));
+  return {
+    baselineNumber, lastArchivedNumber,
+    baselineHash: first.block.hash, lastArchivedHash: last.block.hash,
+    recordsByNumber: new Map(records.map(record => [Number(BigInt(record.block.number)), record]))
+  };
+};
 
 test("audits contiguous archive, signed transaction fields and matching receipts", () => {
   const baseline = blockRecord(10, hash(9));
-  const txHash = hash(100);
-  const next = blockRecord(11, hash(10), [{ nonce: 7, hash: txHash }]);
-  const archive = {
-    baselineNumber: 10, lastArchivedNumber: 11,
-    recordsByNumber: new Map([[10, baseline], [11, next]])
-  };
-  const result = auditArchiveForRecovery({ archive, expectedChainId: 1 });
+  const next = blockRecord(11, hash(10), [{ nonce: 7, hash: hash(100) }]);
+  const result = auditArchiveForRecovery({ archive: makeArchive([baseline, next]), expectedChainId: 1 });
   assert.equal(result.ok, true);
   assert.equal(result.blocksChecked, 2);
   assert.equal(result.transactionsChecked, 1);
@@ -42,11 +48,7 @@ test("rejects parent-hash gaps and incomplete transaction receipts", () => {
   const baseline = blockRecord(10, hash(9));
   const next = blockRecord(11, hash(999), [{ nonce: 7, hash: hash(100) }]);
   next.receipts = [];
-  const archive = {
-    baselineNumber: 10, lastArchivedNumber: 11,
-    recordsByNumber: new Map([[10, baseline], [11, next]])
-  };
-  const result = auditArchiveForRecovery({ archive });
+  const result = auditArchiveForRecovery({ archive: makeArchive([baseline, next]) });
   assert.equal(result.ok, false);
   assert.ok(result.issues.includes("ARCHIVE_PARENT_HASH_MISMATCH:11"));
   assert.ok(result.issues.some(issue => issue.startsWith("TRANSACTION_RECEIPT_MISSING_OR_MISMATCHED:")));
@@ -56,19 +58,16 @@ test("rejects nonce gaps for a sender", () => {
   const baseline = blockRecord(10, hash(9));
   const first = blockRecord(11, hash(10), [{ nonce: 2, hash: hash(101) }]);
   const second = blockRecord(12, hash(11), [{ nonce: 4, hash: hash(102) }]);
-  const archive = {
-    baselineNumber: 10, lastArchivedNumber: 12,
-    recordsByNumber: new Map([[10, baseline], [11, first], [12, second]])
-  };
-  const result = auditArchiveForRecovery({ archive });
+  const result = auditArchiveForRecovery({ archive: makeArchive([baseline, first, second]) });
   assert.ok(result.issues.some(issue => issue.startsWith("SENDER_NONCE_GAP:")));
   assert.equal(result.transactionReplayCandidate, false);
 });
 
 test("rejects a configured chain ID other than Ethereum Mainnet fork chain ID 1", () => {
   const baseline = blockRecord(10, hash(9));
-  const archive = { baselineNumber: 10, lastArchivedNumber: 10, recordsByNumber: new Map([[10, baseline]]) };
-  const result = auditArchiveForRecovery({ archive, expectedChainId: 1, configuredChainId: 31337 });
+  const result = auditArchiveForRecovery({
+    archive: makeArchive([baseline]), expectedChainId: 1, configuredChainId: 31337
+  });
   assert.equal(result.archiveStructurallyConsistent, false);
   assert.ok(result.issues.includes("CONFIGURED_CHAIN_ID_MISMATCH:31337"));
   assert.equal(result.safeToReplaceEvmState, false);
@@ -80,11 +79,26 @@ test("rejects extra receipts that do not correspond to archived transactions", (
     transactionHash: hash(777), blockHash: hash(10),
     blockNumber: "0xa", status: "0x1", logs: []
   }];
-  const archive = {
-    baselineNumber: 10, lastArchivedNumber: 10,
-    recordsByNumber: new Map([[10, baseline]])
-  };
-  const result = auditArchiveForRecovery({ archive });
+  const result = auditArchiveForRecovery({ archive: makeArchive([baseline]) });
   assert.equal(result.ok, false);
   assert.ok(result.issues.includes("ARCHIVE_RECEIPT_COUNT_MISMATCH:10"));
+});
+
+test("rejects archive metadata hashes that disagree with the persisted records", () => {
+  const baseline = blockRecord(10, hash(9));
+  const archive = makeArchive([baseline]);
+  archive.lastArchivedHash = hash(999);
+  const result = auditArchiveForRecovery({ archive });
+  assert.ok(result.issues.includes("ARCHIVE_TIP_HASH_MISMATCH"));
+  assert.equal(result.safeToReplaceEvmState, false);
+});
+
+test("returns a failed audit instead of throwing on malformed block and transaction quantities", () => {
+  const baseline = blockRecord(10, hash(9), [{ nonce: 1, hash: hash(101) }]);
+  baseline.block.number = "not-hex";
+  baseline.block.transactions[0].nonce = "not-hex";
+  const result = auditArchiveForRecovery({ archive: makeArchive([baseline]) });
+  assert.equal(result.ok, false);
+  assert.ok(result.issues.includes("ARCHIVE_BLOCK_NUMBER_MISMATCH:10"));
+  assert.ok(result.issues.some(issue => issue.startsWith("TRANSACTION_NONCE_MISSING:")));
 });
