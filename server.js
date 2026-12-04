@@ -801,13 +801,27 @@ function amountRawGuard(value) {
 
 app.post("/admin/snapshot", adminLimiter, requireAdmin, requireRecoveryReady, async (_req, res) => {
   try {
+    const latestHex = await rpc("eth_blockNumber");
+    const latestNumber = Number(BigInt(latestHex));
+    const latestBlock = await rpc("eth_getBlockByNumber", [latestHex, false]);
+    const archiveStatus = blockArchive?.getStatus?.() || {};
+    if (!latestBlock?.hash || archiveStatus.lastArchivedNumber !== latestNumber ||
+        archiveStatus.lastArchivedHash?.toLowerCase() !== latestBlock.hash.toLowerCase()) {
+      throw new Error("SNAPSHOT_ARCHIVE_MISMATCH: wait until the archive catches up with the active Anvil head");
+    }
     const state = await rpc("anvil_dumpState", [true]);
-    const tmp = `${MANUAL_SNAPSHOT_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ state }, null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, MANUAL_SNAPSHOT_FILE);
-    res.json({ ok: true, snapshot: path.basename(MANUAL_SNAPSHOT_FILE) });
+    const verifyHex = await rpc("eth_blockNumber");
+    const verifyBlock = await rpc("eth_getBlockByNumber", [verifyHex, false]);
+    if (Number(BigInt(verifyHex)) !== latestNumber ||
+        verifyBlock?.hash?.toLowerCase() !== latestBlock.hash.toLowerCase()) {
+      throw new Error("SNAPSHOT_HEAD_CHANGED: Anvil advanced during snapshot capture; retry after archive catch-up");
+    }
+    const metadata = { blockNumber: latestNumber, blockHash: latestBlock.hash, chainId: CHAIN_ID, forkBaseline: blockArchive.baselineNumber };
+    await persistAnvilRpcState(RPC_STATE_FILE, state, metadata);
+    await persistAnvilRpcState(MANUAL_SNAPSHOT_FILE, state, metadata);
+    res.json({ ok: true, snapshots: [path.basename(RPC_STATE_FILE), path.basename(MANUAL_SNAPSHOT_FILE)], ...metadata });
   } catch (err) {
-    res.status(500).json({ error: String(err.message || "Snapshot failed") });
+    res.status(409).json({ error: String(err.message || err) });
   }
 });
 
@@ -817,7 +831,29 @@ async function main() {
   // is inconsistent. Do not truncate, rewrite, replay, or reset the archive.
   // First start Anvil at the archive's original upstream baseline, then expose
   // the RPC gateway so operators can inspect recovery data without data loss.
-  blockArchive = new BlockArchive({ dataDir: DATA_DIR, rpc, pollMs: Number(process.env.BLOCK_ARCHIVE_POLL_MS || 1000) });
+  blockArchive = new BlockArchive({
+    dataDir: DATA_DIR,
+    rpc,
+    pollMs: Number(process.env.BLOCK_ARCHIVE_POLL_MS || 1000),
+    onCheckpoint: async ({ number, hash }) => {
+      const latestHex = await rpc("eth_blockNumber");
+      const latestNumber = Number(BigInt(latestHex));
+      const latestBlock = await rpc("eth_getBlockByNumber", [latestHex, false]);
+      if (latestNumber !== number || latestBlock?.hash?.toLowerCase() !== String(hash).toLowerCase()) {
+        throw new Error("CHECKPOINT_HEAD_MISMATCH: active Anvil head differs from archived tip");
+      }
+      const state = await rpc("anvil_dumpState", [true]);
+      const verifyHex = await rpc("eth_blockNumber");
+      const verifyBlock = await rpc("eth_getBlockByNumber", [verifyHex, false]);
+      if (Number(BigInt(verifyHex)) !== number || verifyBlock?.hash?.toLowerCase() !== String(hash).toLowerCase()) {
+        throw new Error("CHECKPOINT_HEAD_CHANGED: Anvil advanced during state capture; checkpoint not written");
+      }
+      const metadata = { blockNumber: number, blockHash: hash, chainId: CHAIN_ID, forkBaseline: blockArchive.baselineNumber };
+      await persistAnvilRpcState(RPC_STATE_FILE, state, metadata);
+      await persistAnvilRpcState(MANUAL_SNAPSHOT_FILE, state, metadata);
+      console.log("ANVIL_CHECKPOINT_PERSISTED block=" + number + " hash=" + hash);
+    }
+  });
   startAnvil(blockArchive.baselineNumber);
   await waitForAnvil();
 
@@ -905,17 +941,14 @@ async function shutdown(signal) {
         throw new Error("ARCHIVE_HEAD_MISMATCH: refusing to persist a state that does not match the durable archive");
       }
     }
-    await persistAnvilRpcState(RPC_STATE_FILE, state);
-    const manualTmp = `${MANUAL_SNAPSHOT_FILE}.tmp`;
-    const manualFd = fs.openSync(manualTmp, "w", 0o600);
-    try {
-      fs.writeFileSync(manualFd, JSON.stringify({
-        state, savedAt: new Date().toISOString(),
-        blockNumber: latestHex, blockHash: latestBlock.hash
-      }, null, 2) + "\n");
-      fs.fsyncSync(manualFd);
-    } finally { fs.closeSync(manualFd); }
-    fs.renameSync(manualTmp, MANUAL_SNAPSHOT_FILE);
+    const metadata = {
+      blockNumber: Number(BigInt(latestHex)),
+      blockHash: latestBlock.hash,
+      chainId: CHAIN_ID,
+      forkBaseline: blockArchive?.baselineNumber ?? Number(BigInt(latestHex))
+    };
+    await persistAnvilRpcState(RPC_STATE_FILE, state, metadata);
+    await persistAnvilRpcState(MANUAL_SNAPSHOT_FILE, state, metadata);
     console.log(`ANVIL_STATE_PERSISTED block=${Number(BigInt(latestHex))} hash=${latestBlock.hash} file=${RPC_STATE_FILE}`);
   } catch (e) {
     console.error("ANVIL_STATE_PERSIST_FAILED:", e.message);
