@@ -112,8 +112,15 @@ export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, arch
   const legacySnapshot = readSnapshot(legacyFilePath, true);
   const hasArchive = archive?.lastArchivedNumber !== null && archive?.lastArchivedNumber !== undefined;
   const candidates = [];
+  const metadataFailures = [];
   const add = (snapshot, source) => {
-    if (snapshot && !candidates.some(candidate => candidate.source === source)) candidates.push({ snapshot, source });
+    if (!snapshot || candidates.some(candidate => candidate.source === source)) return;
+    if (hasArchive && snapshot.forkBaseline !== null && snapshot.forkBaseline !== undefined &&
+        snapshot.forkBaseline !== archive.baselineNumber) {
+      metadataFailures.push("ANVIL_SNAPSHOT_BASELINE_MISMATCH: source=" + source);
+      return;
+    }
+    candidates.push({ snapshot, source });
   };
   if (hasArchive) {
     if (legacySnapshot && legacySnapshot.blockNumber === archive.lastArchivedNumber &&
@@ -128,7 +135,7 @@ export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, arch
     if (hasArchive) throw new Error("ANVIL_RPC_STATE_MISSING: archive exists but no restorable Anvil snapshot was found");
     return { restored: false, source: null };
   }
-  const failures = [];
+  const failures = [...metadataFailures];
   for (const candidate of candidates) {
     try {
       await rpc("anvil_loadState", [candidate.snapshot.state]);
