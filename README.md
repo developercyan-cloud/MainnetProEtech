@@ -74,7 +74,7 @@ curl -X POST https://TU-DOMINIO-RAILWAY.up.railway.app/rpc \
   -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}'
 ```
-El Chain ID debe ser `0x1` (31337).
+El Chain ID debe ser `0x1` (1).
 
 
 ## Diagnóstico de recuperación (solo lectura)
