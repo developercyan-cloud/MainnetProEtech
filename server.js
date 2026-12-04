@@ -138,12 +138,15 @@ async function rpcWithTransientRetry(method, params = [], requestId = null) {
       return result;
     } catch (err) {
       lastError = err;
+      const message = String(err.message || "RPC request failed");
+      const retryable = /Anvil RPC HTTP (429|5\\d\\d)|fetch failed|network|timeout|timed out|ECONNRESET|EAI_AGAIN|socket|aborted/i.test(message);
       console.warn("RPC_TRANSIENT_FAILURE:", JSON.stringify({
-        method, requestId, attempt, maxAttempts,
+        method, requestId, attempt, maxAttempts, retryable,
         blockTag: params?.[1] ?? null,
-        error: String(err.message || "RPC request failed").slice(0, 180)
+        error: message.slice(0, 180)
       }));
-      if (attempt < maxAttempts) await sleep(250 * (2 ** (attempt - 1)));
+      if (!retryable || attempt >= maxAttempts) break;
+      await sleep(250 * (2 ** (attempt - 1)));
     }
   }
   throw lastError;
@@ -360,7 +363,9 @@ async function handlePublicRpcItem(item) {
           params[0] = "0x" + blockArchive.lastArchivedNumber.toString(16);
         }
         const archived = blockArchive?.getArchivedRpcResult(item.method, params);
-        result = archived?.handled ? archived.result : await rpcWithTransientRetry(item.method, params, item.id);
+        result = archived?.handled ? archived.result : item.method === "eth_getBalance"
+          ? await rpcWithTransientRetry(item.method, params, item.id)
+          : await rpc(item.method, params);
       }
     }
     return item.id === undefined ? null : { jsonrpc: "2.0", id: item.id, result };
