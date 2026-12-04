@@ -1,41 +1,51 @@
 /**
- * Read-only audit of archived blocks before any state reconstruction.
- *
- * The archive stores mined blocks, transactions and receipts. It does not
- * record direct Anvil state mutations (for example anvil_setStorageAt or
- * anvil_setBalance), so a complete transaction archive alone is not proof
- * that replaying transactions can reproduce the full EVM state.
+ * Read-only structural audit of the append-only block archive.
+ * This archive does not capture direct Anvil state mutations, so structural
+ * consistency can never authorize transaction replay or EVM-state replacement.
  */
 export function auditArchiveForRecovery({ archive, expectedChainId = 1, configuredChainId = expectedChainId }) {
   const baseline = archive?.baselineNumber;
   const tip = archive?.lastArchivedNumber;
   const records = archive?.recordsByNumber;
-
   const issues = [];
-  if (configuredChainId !== expectedChainId) issues.push(`CONFIGURED_CHAIN_ID_MISMATCH:${configuredChainId}`);
   const blocks = [];
   const transactions = [];
   const nonceBySender = new Map();
 
-  if (!Number.isSafeInteger(baseline) || !Number.isSafeInteger(tip) || !(records instanceof Map)) {
-    return {
-      ok: false,
-      chainId: expectedChainId,
-      baseline: baseline ?? null,
-      tip: tip ?? null,
-      blocksChecked: 0,
-      transactionsChecked: 0,
-      issues: [...issues, "ARCHIVE_METADATA_INCOMPLETE"],
-      archiveStructurallyConsistent: false,
-      safeToReplaceEvmState: false,
-      stateMutationCoverage: "not_recorded",
-      warning: "This audit is read-only. The block archive does not capture direct Anvil state mutations."
-    };
+  if (configuredChainId !== expectedChainId) {
+    issues.push(`CONFIGURED_CHAIN_ID_MISMATCH:${configuredChainId}`);
+  }
+  if (!Number.isSafeInteger(baseline) || !Number.isSafeInteger(tip) ||
+      baseline < 0 || tip < baseline || !(records instanceof Map)) {
+    issues.push("ARCHIVE_METADATA_INCOMPLETE");
+    return report({ baseline, tip, expectedChainId, issues, blocks, transactions });
+  }
+
+  const expectedCount = tip - baseline + 1;
+  const entries = [...records.entries()].sort((a, b) => a[0] - b[0]);
+  if (!Number.isSafeInteger(expectedCount) || entries.length !== expectedCount) {
+    issues.push("ARCHIVE_RECORD_COUNT_MISMATCH");
+  }
+  if (entries.some(([number], index) => number !== baseline + index)) {
+    issues.push("ARCHIVE_BLOCK_SEQUENCE_GAP_OR_OUT_OF_RANGE");
+  }
+
+  const baselineRecord = records.get(baseline);
+  const tipRecord = records.get(tip);
+  const baselineHash = String(archive?.baselineHash || "").toLowerCase();
+  const tipHash = String(archive?.lastArchivedHash || "").toLowerCase();
+  if (!/^0x[0-9a-f]{64}$/i.test(baselineHash) ||
+      baselineRecord?.block?.hash?.toLowerCase() !== baselineHash) {
+    issues.push("ARCHIVE_BASELINE_HASH_MISMATCH");
+  }
+  if (!/^0x[0-9a-f]{64}$/i.test(tipHash) ||
+      tipRecord?.block?.hash?.toLowerCase() !== tipHash) {
+    issues.push("ARCHIVE_TIP_HASH_MISMATCH");
   }
 
   let previousHash = null;
-  for (let number = baseline; number <= tip; number++) {
-    const record = records.get(number);
+  for (const [number, record] of entries) {
+    if (!Number.isSafeInteger(number) || number < baseline || number > tip) continue;
     const block = record?.block;
     if (!block) {
       issues.push(`ARCHIVE_BLOCK_MISSING:${number}`);
@@ -43,20 +53,35 @@ export function auditArchiveForRecovery({ archive, expectedChainId = 1, configur
       continue;
     }
 
-    const blockNumber = Number(BigInt(block.number));
+    let blockNumber = null;
+    try {
+      if (typeof block.number === "string" && /^0x[0-9a-f]+$/i.test(block.number)) {
+        blockNumber = Number(BigInt(block.number));
+      }
+    } catch {}
     if (blockNumber !== number) issues.push(`ARCHIVE_BLOCK_NUMBER_MISMATCH:${number}`);
-    if (previousHash && String(block.parentHash || "").toLowerCase() !== previousHash) {
+
+    const blockHash = String(block.hash || "").toLowerCase();
+    const parentHash = String(block.parentHash || "").toLowerCase();
+    if (!/^0x[0-9a-f]{64}$/i.test(blockHash)) issues.push(`ARCHIVE_BLOCK_HASH_INVALID:${number}`);
+    if (!/^0x[0-9a-f]{64}$/i.test(parentHash)) issues.push(`ARCHIVE_PARENT_HASH_INVALID:${number}`);
+    if (previousHash && parentHash !== previousHash) {
       issues.push(`ARCHIVE_PARENT_HASH_MISMATCH:${number}`);
     }
-    previousHash = String(block.hash || "").toLowerCase();
-    blocks.push({ number, hash: block.hash, parentHash: block.parentHash });
+    previousHash = blockHash;
+    blocks.push({ number, hash: block.hash ?? null, parentHash: block.parentHash ?? null });
 
     const receipts = Array.isArray(record.receipts) ? record.receipts : [];
     const blockTransactions = Array.isArray(block.transactions) ? block.transactions : [];
-    if (receipts.length !== blockTransactions.length) issues.push(`ARCHIVE_RECEIPT_COUNT_MISMATCH:${number}`);
-    const receiptsByHash = new Map(receipts.map(receipt =>
-      [String(receipt?.transactionHash || "").toLowerCase(), receipt]
-    ));
+    if (receipts.length !== blockTransactions.length) {
+      issues.push(`ARCHIVE_RECEIPT_COUNT_MISMATCH:${number}`);
+    }
+    const receiptsByHash = new Map();
+    for (const receipt of receipts) {
+      const receiptHash = String(receipt?.transactionHash || "").toLowerCase();
+      if (receiptsByHash.has(receiptHash)) issues.push(`ARCHIVE_DUPLICATE_RECEIPT:${number}`);
+      receiptsByHash.set(receiptHash, receipt);
+    }
 
     for (const tx of blockTransactions) {
       if (!tx || typeof tx !== "object" || !tx.hash) {
@@ -66,18 +91,24 @@ export function auditArchiveForRecovery({ archive, expectedChainId = 1, configur
       const hash = String(tx.hash).toLowerCase();
       const receipt = receiptsByHash.get(hash);
       const sender = String(tx.from || "").toLowerCase();
-      const nonce = tx.nonce === undefined ? null : Number(BigInt(tx.nonce));
-      const txBlockNumber = tx.blockNumber === undefined ? null : Number(BigInt(tx.blockNumber));
+      const parseQuantity = value => {
+        if (typeof value !== "string" || !/^0x[0-9a-f]+$/i.test(value)) return null;
+        try {
+          const parsed = Number(BigInt(value));
+          return Number.isSafeInteger(parsed) ? parsed : null;
+        } catch { return null; }
+      };
+      const nonce = parseQuantity(tx.nonce);
+      const txBlockNumber = parseQuantity(tx.blockNumber);
       const txBlockHash = String(tx.blockHash || "").toLowerCase();
-
       if (!/^0x[0-9a-f]{64}$/i.test(hash)) issues.push(`TRANSACTION_HASH_INVALID:${number}`);
-      if (!sender || !/^0x[0-9a-f]{40}$/i.test(sender)) issues.push(`TRANSACTION_SENDER_MISSING:${hash}`);
-      if (!Number.isSafeInteger(nonce)) issues.push(`TRANSACTION_NONCE_MISSING:${hash}`);
-      if (txBlockNumber !== number || txBlockHash !== String(block.hash).toLowerCase()) {
+      if (!/^0x[0-9a-f]{40}$/i.test(sender)) issues.push(`TRANSACTION_SENDER_MISSING:${hash}`);
+      if (nonce === null) issues.push(`TRANSACTION_NONCE_MISSING:${hash}`);
+      if (txBlockNumber !== number || txBlockHash !== blockHash) {
         issues.push(`TRANSACTION_BLOCK_REFERENCE_MISMATCH:${hash}`);
       }
 
-      const txChainId = tx.chainId === undefined ? null : Number(BigInt(tx.chainId));
+      const txChainId = parseQuantity(tx.chainId);
       if (txChainId !== expectedChainId) issues.push(`TRANSACTION_CHAIN_ID_MISMATCH:${hash}`);
       const signaturePresent = Boolean(tx.r && tx.s && (tx.v !== undefined || tx.yParity !== undefined));
       const feePresent = tx.gasPrice !== undefined ||
@@ -87,40 +118,37 @@ export function auditArchiveForRecovery({ archive, expectedChainId = 1, configur
         issues.push(`TRANSACTION_SIGNED_FIELDS_INCOMPLETE:${hash}`);
       }
 
-      if (!receipt || String(receipt.blockHash || "").toLowerCase() !== String(block.hash).toLowerCase() ||
-          Number(BigInt(receipt.blockNumber || "0x0")) !== number ||
+      const receiptBlockNumber = parseQuantity(receipt?.blockNumber);
+      if (!receipt || String(receipt.blockHash || "").toLowerCase() !== blockHash ||
+          receiptBlockNumber !== number ||
           String(receipt.transactionHash || "").toLowerCase() !== hash ||
           !Array.isArray(receipt.logs)) {
         issues.push(`TRANSACTION_RECEIPT_MISSING_OR_MISMATCHED:${hash}`);
       }
 
-      if (sender && Number.isSafeInteger(nonce)) {
+      if (sender && nonce !== null) {
         const previousNonce = nonceBySender.get(sender);
         if (previousNonce !== undefined && nonce !== previousNonce + 1) {
           issues.push(`SENDER_NONCE_GAP:${sender}:${previousNonce}->${nonce}`);
         }
         nonceBySender.set(sender, nonce);
       }
-
-      transactions.push({
-        hash,
-        from: sender || null,
-        nonce,
-        blockNumber: number,
-        receiptStatus: receipt?.status ?? null
-      });
+      transactions.push({ hash, from: sender || null, nonce, blockNumber: number, receiptStatus: receipt?.status ?? null });
     }
   }
 
   const uniqueHashes = new Set(transactions.map(tx => tx.hash));
   if (uniqueHashes.size !== transactions.length) issues.push("DUPLICATE_TRANSACTION_HASH");
+  const structuralOk = issues.length === 0 && blocks.length === expectedCount;
+  return report({ baseline, tip, expectedChainId, issues, blocks, transactions, structuralOk });
+}
 
-  const structuralOk = issues.length === 0 && blocks.length === tip - baseline + 1;
+function report({ baseline, tip, expectedChainId, issues, blocks, transactions, structuralOk = false }) {
   return {
     ok: structuralOk,
     chainId: expectedChainId,
-    baseline,
-    tip,
+    baseline: baseline ?? null,
+    tip: tip ?? null,
     blocksChecked: blocks.length,
     transactionsChecked: transactions.length,
     blocks,
@@ -130,6 +158,6 @@ export function auditArchiveForRecovery({ archive, expectedChainId = 1, configur
     transactionReplayCandidate: false,
     safeToReplaceEvmState: false,
     stateMutationCoverage: "not_recorded",
-    warning: "This report checks archive structure and signature-field presence, not cryptographic signature validity or complete EVM state. Direct Anvil state mutations are not represented in block/receipt records. Transaction replay is not authorized by this report."
+    warning: "This read-only report checks archive structure and signature-field presence, not cryptographic signature validity or complete EVM state. Direct Anvil state mutations are not recorded. It never authorizes transaction replay or EVM-state replacement."
   };
 }
