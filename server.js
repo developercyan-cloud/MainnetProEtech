@@ -10,6 +10,7 @@ import { BlockArchive } from "./block-archive.js";
 import { processRpcBatch, MAX_RPC_BATCH_ITEMS } from "./rpc-batch.js";
 import { persistAnvilRpcState, restoreAnvilRpcState } from "./anvil-state-persistence.js";
 import { buildAnvilArgs } from "./anvil-start.js";
+import { createRecoveryWriteGuard } from "./recovery-write-guard.js";
 
 const PORT = Number(process.env.PORT || 3000);
 const ANVIL_HOST = process.env.ANVIL_HOST || "127.0.0.1";
@@ -83,6 +84,7 @@ let recoveryError = null;
 let shuttingDown = false;
 let transferInProgress = false;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const requireRecoveryReady = createRecoveryWriteGuard(() => ({ blocked: recoveryBlocked, error: recoveryError }));
 
 function startAnvil(forkBlockNumber = null) {
   const args = buildAnvilArgs({
@@ -369,7 +371,7 @@ async function tokenBalanceRaw(address) {
   return BigInt(await rpc("eth_call", [{ to: USDT, data }, "latest"]));
 }
 
-app.post("/admin/transfer-usdt", adminLimiter, requireAdmin, async (req, res) => {
+app.post("/admin/transfer-usdt", adminLimiter, requireAdmin, requireRecoveryReady, async (req, res) => {
   let impersonating = false;
   let from = "";
   let to = "";
@@ -639,7 +641,7 @@ app.get("/admin/transfer-status", adminLimiter, requireAdmin, (req, res) => {
   });
 });
 
-app.post("/admin/fund-usdt", adminLimiter, requireAdmin, async (req, res) => {
+app.post("/admin/fund-usdt", adminLimiter, requireAdmin, requireRecoveryReady, async (req, res) => {
   try {
     const { address, amount, gasEth = "5" } = req.body || {};
     if (!isAddress(address)) return res.status(400).json({ error: "Invalid Ethereum address" });
@@ -701,7 +703,7 @@ function amountRawGuard(value) {
   catch (e) { throw new Error(e.message); }
 }
 
-app.post("/admin/snapshot", adminLimiter, requireAdmin, async (_req, res) => {
+app.post("/admin/snapshot", adminLimiter, requireAdmin, requireRecoveryReady, async (_req, res) => {
   try {
     const state = await rpc("anvil_dumpState");
     const tmp = `${MANUAL_SNAPSHOT_FILE}.tmp`;
