@@ -282,3 +282,54 @@ test("evm_revert removes candidate-only state after a failed snapshot probe", as
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+test("reverts each failed candidate before probing the next candidate", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rpc-state-"));
+  try {
+    const rpcFile = path.join(dir, "state.hex");
+    const legacyFile = path.join(dir, "manual.json");
+    const archivedHash = "0x" + "a".repeat(64);
+    fs.writeFileSync(rpcFile, "0xbeef");
+    fs.writeFileSync(legacyFile, JSON.stringify({ state: "0xcafe", savedAt: "legacy" }));
+    let liveState = { baseline: true };
+    const snapshots = new Map();
+    let nextSnapshot = 0;
+    const archive = { lastArchivedNumber: 5, lastArchivedHash: archivedHash };
+    const rpc = async (method, params) => {
+      if (method === "evm_snapshot") {
+        const id = "0x" + (++nextSnapshot).toString(16);
+        snapshots.set(id, structuredClone(liveState));
+        return id;
+      }
+      if (method === "evm_revert") {
+        const state = snapshots.get(params[0]);
+        if (!state) return false;
+        liveState = structuredClone(state);
+        snapshots.delete(params[0]);
+        return true;
+      }
+      if (method === "anvil_loadState") {
+        if (params[0] === "0xcafe") liveState.failedCandidateOnly = true;
+        if (params[0] === "0xbeef") {
+          assert.equal(Object.hasOwn(liveState, "failedCandidateOnly"), false);
+          liveState.validCandidate = true;
+        }
+        return true;
+      }
+      if (method === "eth_blockNumber") return liveState.validCandidate ? "0x5" : "0x4";
+      if (method === "eth_getBlockByNumber") return { hash: archivedHash };
+      throw new Error("Unexpected RPC method " + method);
+    };
+    const result = await restoreAnvilRpcState({
+      filePath: rpcFile, legacyFilePath: legacyFile, rpc, archive
+    });
+    assert.equal(result.restored, true);
+    assert.equal(result.source, rpcFile);
+    assert.equal(liveState.baseline, true);
+    assert.equal(liveState.failedCandidateOnly, undefined);
+    assert.equal(liveState.validCandidate, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
