@@ -362,6 +362,15 @@ function inspectSnapshotFile(filePath, format) {
     result.modifiedAt = stat.mtime.toISOString();
     result.sha256 = createHash("sha256").update(raw).digest("hex");
     if (format === "rpc-envelope") {
+      // Support both the legacy raw-hex dump and the newer versioned JSON envelope.
+      // The RPC recovery reader accepts both formats; diagnostics must report them consistently.
+      if (/^0x[0-9a-f]+$/i.test(raw.trim())) {
+        const state = raw.trim();
+        result.formatValid = true;
+        result.stateBytes = Math.floor((state.length - 2) / 2);
+        result.metadataAvailable = false;
+        result.format = "legacy-raw-hex";
+      } else {
       const parsed = JSON.parse(raw);
       const state = parsed?.state;
       result.formatValid = typeof state === "string" && /^0x[0-9a-f]+$/i.test(state);
@@ -377,6 +386,8 @@ function inspectSnapshotFile(filePath, format) {
       result.forkBaseline = Number.isSafeInteger(parsed?.forkBaseline) ? parsed.forkBaseline : null;
       result.metadataAvailable = result.blockNumber !== null && result.blockHash !== null &&
         result.chainId !== null && result.forkBaseline !== null;
+      result.format = "versioned-json-envelope";
+      }
     } else if (format === "legacy-json") {
       const parsed = JSON.parse(raw);
       const state = parsed?.state;
