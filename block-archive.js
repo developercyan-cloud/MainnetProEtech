@@ -7,9 +7,12 @@ import path from "node:path";
  * database or Anvil's live chain state.
  */
 export class BlockArchive {
-  constructor({ dataDir, rpc, pollMs = 1000 }) {
-    this.file = path.join(dataDir, "anvil-block-archive.jsonl");
-    this.metaFile = path.join(dataDir, "anvil-block-archive.meta.json");
+  constructor({ dataDir, rpc, pollMs = 1000, archiveName = "anvil-block-archive.jsonl" }) {
+    if (typeof archiveName !== "string" || !/^[a-z0-9][a-z0-9._-]*\.jsonl$/i.test(archiveName)) {
+      throw new Error("BLOCK_ARCHIVE_NAME_INVALID: expected a safe JSONL filename");
+    }
+    this.file = path.join(dataDir, archiveName);
+    this.metaFile = path.join(dataDir, archiveName.replace(/\.jsonl$/i, ".meta.json"));
     this.rpc = rpc;
     this.pollMs = pollMs;
     this.recordsByNumber = new Map();
