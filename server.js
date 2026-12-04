@@ -18,6 +18,10 @@ const ANVIL_HOST = process.env.ANVIL_HOST || "127.0.0.1";
 const ANVIL_PORT = Number(process.env.ANVIL_PORT || 8545);
 const CHAIN_ID = Number(process.env.CHAIN_ID || 1);
 const DATA_DIR = process.env.DATA_DIR || "/data";
+// Testnet mode prioritizes usable wallet transactions and Blockscout indexing.
+// It trusts Anvil's own persistent --state file and starts a fresh, namespaced
+// local-block archive instead of blocking writes on legacy archive divergence.
+const TESTNET_MODE = process.env.TESTNET_MODE === "1";
 const STATE_FILE = path.join(DATA_DIR, "anvil-state.json");
 const MANUAL_SNAPSHOT_FILE = path.join(DATA_DIR, "manual-anvil-dump.json");
 const RPC_STATE_FILE = path.join(DATA_DIR, "anvil-rpc-state.hex");
@@ -192,6 +196,7 @@ app.get("/", (_req, res) => res.json({
   service: "ProEshop Anvil Virtual Ethereum",
   chainId: CHAIN_ID,
   network: "isolated-ethereum-mainnet-fork",
+  mode: TESTNET_MODE ? "wallet-testnet" : "archive-recovery",
   usdt: USDT,
   warning: "TEST NETWORK ONLY. Fork balances are not real or transferable USDT.",
   endpoints: { rpc: "/rpc", health: "/health", admin: "/admin/fund-usdt", transfer: "/admin/transfer-usdt", transferStatus: "/admin/transfer-status" }
@@ -211,6 +216,7 @@ app.get("/health", async (_req, res) => {
       blockNumber: Number.parseInt(blockNumber, 16),
       stateFileConfigured: STATE_FILE,
       forkConfigured: Boolean(FORK_URL),
+      testnetMode: TESTNET_MODE,
       blockArchive: blockArchive?.getStatus() || { ready: false }
     });
   } catch {
@@ -745,7 +751,12 @@ async function main() {
   // is inconsistent. Do not truncate, rewrite, replay, or reset the archive.
   // First start Anvil at the archive's original upstream baseline, then expose
   // the RPC gateway so operators can inspect recovery data without data loss.
-  blockArchive = new BlockArchive({ dataDir: DATA_DIR, rpc, pollMs: Number(process.env.BLOCK_ARCHIVE_POLL_MS || 1000) });
+  blockArchive = new BlockArchive({
+    dataDir: DATA_DIR,
+    rpc,
+    pollMs: Number(process.env.BLOCK_ARCHIVE_POLL_MS || 1000),
+    archiveName: TESTNET_MODE ? "anvil-testnet-block-archive.jsonl" : undefined
+  });
   startAnvil(blockArchive.baselineNumber);
   await waitForAnvil();
 
@@ -768,21 +779,31 @@ async function main() {
     diagnostics.manualSnapshotMetadata = "unreadable";
   }
 
-  try {
-    const restored = await restoreAnvilRpcState({
-      filePath: RPC_STATE_FILE,
-      legacyFilePath: MANUAL_SNAPSHOT_FILE,
-      rpc,
-      archive: blockArchive
-    });
-    diagnostics.restore = "ok";
-    diagnostics.restoreSource = restored.source;
-  } catch (err) {
-    recoveryBlocked = true;
-    recoveryError = String(err.message || err).slice(0, 500);
-    diagnostics.restore = "blocked";
-    diagnostics.restoreError = recoveryError;
-    console.error("ANVIL_RECOVERY_BLOCKED:", recoveryError);
+  if (TESTNET_MODE) {
+    // Anvil has already loaded its persistent --state file during startup.
+    // Do not compare it with legacy audit archives: those archives are not
+    // required to operate the testnet or retain Blockscout's indexed history.
+    diagnostics.restore = "anvil_state_file";
+    diagnostics.restoreSource = STATE_FILE;
+    diagnostics.legacyArchiveIgnored = true;
+    console.log("ANVIL_TESTNET_MODE: enabled; legacy archive reconciliation is bypassed");
+  } else {
+    try {
+      const restored = await restoreAnvilRpcState({
+        filePath: RPC_STATE_FILE,
+        legacyFilePath: MANUAL_SNAPSHOT_FILE,
+        rpc,
+        archive: blockArchive
+      });
+      diagnostics.restore = "ok";
+      diagnostics.restoreSource = restored.source;
+    } catch (err) {
+      recoveryBlocked = true;
+      recoveryError = String(err.message || err).slice(0, 500);
+      diagnostics.restore = "blocked";
+      diagnostics.restoreError = recoveryError;
+      console.error("ANVIL_RECOVERY_BLOCKED:", recoveryError);
+    }
   }
 
   const activeHex = await rpc("eth_blockNumber");
