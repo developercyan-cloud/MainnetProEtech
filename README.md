@@ -9,6 +9,7 @@ Servicio separado para pruebas EVM. No modifica el backend FastAPI, `static/app.
 - Métodos `anvil_*`, `hardhat_*`, `evm_*`, `personal_*` y `eth_sendTransaction` NO se exponen públicamente.
 - Endpoint administrativo con bearer token para acreditar saldo de prueba en el contrato original de USDT de Ethereum dentro del fork, validando el resultado de `balanceOf`.
 - Archivo de estado Anvil en volumen persistente.
+- Modo de testnet (`TESTNET_MODE=1`) que no bloquea nuevas transacciones por divergencias de archivos históricos antiguos y usa un archivo de bloques nuevo e independiente para Blockscout.
 - Fondeo opcional de ETH de prueba para gas.
 
 ## Seguridad y límites
@@ -28,6 +29,7 @@ La bifurcación requiere un proveedor RPC de Ethereum Mainnet. Su plan puede ten
    - `ETHEREUM_RPC_URL`: URL RPC de Ethereum Mainnet de un proveedor de tu elección.
    - `ADMIN_TOKEN`: secreto aleatorio de 32+ caracteres.
    - `CHAIN_ID`: `1` (obligatorio para este entorno).
+   - `TESTNET_MODE`: `1` para el modo de operación de pruebas descrito en este proyecto.
    - `DATA_DIR`: `/data` (por defecto).
    - `RPC_RATE_LIMIT_PER_MINUTE`: `300` (opcional).
 5. Genera un dominio HTTPS público para el servicio.
@@ -76,6 +78,18 @@ curl -X POST https://TU-DOMINIO-RAILWAY.up.railway.app/rpc \
 ```
 El Chain ID debe ser `0x1` (1).
 
+
+## Modo de operación de testnet
+
+Configura `TESTNET_MODE=1` en el servicio RPC de Staging para priorizar las transacciones nuevas de MetaMask y la indexación de Blockscout. En este modo:
+
+- Anvil restaura su propio archivo persistente `/data/anvil-state.json` al arrancar.
+- No se intenta reconciliar el estado con los archivos históricos antiguos.
+- El archivo local de bloques nuevo es `/data/anvil-testnet-block-archive.jsonl`; los archivos anteriores se conservan intactos.
+- Las escrituras de prueba y el envío de transacciones no quedan bloqueados por la discrepancia histórica anterior.
+- Blockscout debe usar una base PostgreSQL nueva y aislada para este flujo, con `FIRST_BLOCK` igual al bloque de referencia informado por `/health` más uno. No reutilices una base que ya haya indexado un rango anterior distinto.
+
+Este modo no certifica la historia antigua ni debe conectarse a pagos reales. El Chain ID permanece en `1`.
 
 ## Diagnóstico de recuperación (solo lectura)
 
