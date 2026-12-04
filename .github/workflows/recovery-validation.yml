@@ -1,0 +1,29 @@
+name: Recovery validation
+
+on:
+  pull_request:
+    branches: [main, fix/block-all-writes-during-recovery]
+  push:
+    branches: [fix/verified-archive-recovery-preflight-v2]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install dependencies
+        run: npm install
+      - name: Run test suite
+        run: npm test
+      - name: Verify recovery audit is included in image
+        run: grep -q 'COPY archive-recovery-audit.js ./archive-recovery-audit.js' Dockerfile
+      - name: Build Docker image
+        run: docker build -t mainnet-proetech-recovery-audit .

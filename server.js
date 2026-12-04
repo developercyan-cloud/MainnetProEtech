@@ -11,11 +11,12 @@ import { processRpcBatch, MAX_RPC_BATCH_ITEMS } from "./rpc-batch.js";
 import { persistAnvilRpcState, restoreAnvilRpcState } from "./anvil-state-persistence.js";
 import { buildAnvilArgs } from "./anvil-start.js";
 import { createRecoveryWriteGuard } from "./recovery-write-guard.js";
+import { auditArchiveForRecovery } from "./archive-recovery-audit.js";
 
 const PORT = Number(process.env.PORT || 3000);
 const ANVIL_HOST = process.env.ANVIL_HOST || "127.0.0.1";
 const ANVIL_PORT = Number(process.env.ANVIL_PORT || 8545);
-const CHAIN_ID = Number(process.env.CHAIN_ID || 31337);
+const CHAIN_ID = Number(process.env.CHAIN_ID || 1);
 const DATA_DIR = process.env.DATA_DIR || "/data";
 const STATE_FILE = path.join(DATA_DIR, "anvil-state.json");
 const MANUAL_SNAPSHOT_FILE = path.join(DATA_DIR, "manual-anvil-dump.json");
@@ -350,6 +351,29 @@ function requireAdmin(req, res, next) {
   }
   next();
 }
+
+app.get("/admin/recovery-audit", adminLimiter, requireAdmin, async (_req, res) => {
+  try {
+    const report = auditArchiveForRecovery({ archive: blockArchive, expectedChainId: 1, configuredChainId: CHAIN_ID });
+    const activeHex = await rpc("eth_blockNumber");
+    const activeBlock = await rpc("eth_getBlockByNumber", [activeHex, false]);
+    return res.json({
+      ...report,
+      recoveryBlocked,
+      recoveryError,
+      activeBlock: Number(BigInt(activeHex)),
+      activeBlockHash: activeBlock?.hash || null,
+      readOnly: true,
+      stateFilesModified: false
+    });
+  } catch (err) {
+    return res.status(500).json({
+      ok: false,
+      readOnly: true,
+      error: String(err.message || "Recovery audit failed").slice(0, 500)
+    });
+  }
+});
 
 function parseUsdtAmount(value) {
   if (typeof value !== "string" && typeof value !== "number") throw new Error("amount must be a decimal USDT string");
