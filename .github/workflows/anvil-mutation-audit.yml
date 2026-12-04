@@ -1,0 +1,26 @@
+name: Direct Anvil mutation audit tests
+
+on:
+  push:
+    branches:
+      - fix/audit-direct-anvil-state-mutations
+  pull_request:
+    branches:
+      - main
+      - fix/rollback-anvil-state-after-failed-restore
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install
+      - run: npm test
+      - run: grep -q 'COPY anvil-state-mutation-audit.js ./anvil-state-mutation-audit.js' Dockerfile
+      - run: docker build --pull -t mainnet-proetech-mutation-audit .
