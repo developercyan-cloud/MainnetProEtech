@@ -129,8 +129,22 @@ export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, arch
     return { restored: false, source: null };
   }
 
+  // Use an EVM snapshot/revert pair for rollback. anvil_loadState merges
+  // state and cannot remove accounts/storage introduced by a failed candidate.
+  // evm_revert restores the complete pre-probe state atomically.
+  let preProbeSnapshotId;
+  try {
+    preProbeSnapshotId = await rpc("evm_snapshot");
+    if (typeof preProbeSnapshotId !== "string" || !/^0x[0-9a-f]+$/i.test(preProbeSnapshotId)) {
+      throw new Error("evm_snapshot returned an invalid snapshot id");
+    }
+  } catch (err) {
+    throw new Error(`ANVIL_RECOVERY_BASELINE_CAPTURE_FAILED: ${String(err?.message || err)}`);
+  }
+
   const failures = [];
-  for (const candidate of candidates) {
+  for (let index = 0; index < candidates.length; index += 1) {
+    const candidate = candidates[index];
     try {
       await rpc("anvil_loadState", [candidate.snapshot.state]);
       const verified = await verifyLoadedSnapshot({
@@ -140,14 +154,30 @@ export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, arch
     } catch (err) {
       failures.push(String(err?.message || err));
     }
-  }
 
-  // Leave the known RPC snapshot active after failed probes. Do not write or
-  // mutate any persistent file while testing candidate snapshots.
-  if (rpcSnapshot && candidates[candidates.length - 1]?.source !== filePath) {
-    try { await rpc("anvil_loadState", [rpcSnapshot.state]); }
-    catch (err) {
-      failures.push(`ANVIL_RPC_STATE_ROLLBACK_FAILED: ${err.message}`);
+    // evm_revert consumes its snapshot. Revert after EVERY failed candidate
+    // before probing the next one, otherwise candidate state can contaminate
+    // the next candidate and make its verification meaningless.
+    try {
+      const reverted = await rpc("evm_revert", [preProbeSnapshotId]);
+      if (reverted !== true) throw new Error("evm_revert returned false");
+    } catch (err) {
+      throw new Error(
+        `ANVIL_RECOVERY_BASELINE_ROLLBACK_FAILED: ${String(err?.message || err)}; ${failures.join(" || ")}`
+      );
+    }
+
+    if (index < candidates.length - 1) {
+      try {
+        preProbeSnapshotId = await rpc("evm_snapshot");
+        if (typeof preProbeSnapshotId !== "string" || !/^0x[0-9a-f]+$/i.test(preProbeSnapshotId)) {
+          throw new Error("evm_snapshot returned an invalid snapshot id after rollback");
+        }
+      } catch (err) {
+        throw new Error(
+          `ANVIL_RECOVERY_BASELINE_CAPTURE_FAILED: ${String(err?.message || err)}; ${failures.join(" || ")}`
+        );
+      }
     }
   }
 
