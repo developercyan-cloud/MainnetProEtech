@@ -132,6 +132,7 @@ export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, arch
     add(legacySnapshot, legacyFilePath);
   }
   if (!candidates.length) {
+    if (metadataFailures.length) throw new Error("ANVIL_RECOVERY_NO_VERIFIED_SNAPSHOT: " + metadataFailures.join(" || "));
     if (hasArchive) throw new Error("ANVIL_RPC_STATE_MISSING: archive exists but no restorable Anvil snapshot was found");
     return { restored: false, source: null };
   }
