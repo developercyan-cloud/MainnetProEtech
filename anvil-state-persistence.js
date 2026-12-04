@@ -129,14 +129,14 @@ export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, arch
     return { restored: false, source: null };
   }
 
-  // anvil_loadState mutates the live Anvil process. Capture its pre-probe
-  // state first so every failed candidate can be rolled back in memory.
-  // If this safety snapshot cannot be captured, do not load any candidate.
-  let preProbeState;
+  // Use an EVM snapshot/revert pair for rollback. anvil_loadState merges
+  // state and cannot remove accounts/storage introduced by a failed candidate.
+  // evm_revert restores the complete pre-probe state atomically.
+  let preProbeSnapshotId;
   try {
-    preProbeState = await rpc("anvil_dumpState", [true]);
-    if (typeof preProbeState !== "string" || !/^0x[0-9a-f]+$/i.test(preProbeState)) {
-      throw new Error("anvil_dumpState returned an invalid state payload");
+    preProbeSnapshotId = await rpc("evm_snapshot");
+    if (typeof preProbeSnapshotId !== "string" || !/^0x[0-9a-f]+$/i.test(preProbeSnapshotId)) {
+      throw new Error("evm_snapshot returned an invalid snapshot id");
     }
   } catch (err) {
     throw new Error(`ANVIL_RECOVERY_BASELINE_CAPTURE_FAILED: ${String(err?.message || err)}`);
@@ -155,10 +155,11 @@ export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, arch
     }
   }
 
-  // Restore the exact in-memory state that was active before probing. Never
-  // leave the last failed candidate loaded, and never rewrite persistent files.
+  // Revert the whole EVM snapshot. Do not use anvil_loadState here: it merges
+  // state and can leave candidate-only accounts or storage behind.
   try {
-    await rpc("anvil_loadState", [preProbeState]);
+    const reverted = await rpc("evm_revert", [preProbeSnapshotId]);
+    if (reverted !== true) throw new Error("evm_revert returned false");
   } catch (err) {
     failures.push(`ANVIL_RECOVERY_BASELINE_ROLLBACK_FAILED: ${String(err?.message || err)}`);
   }
