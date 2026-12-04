@@ -73,3 +73,18 @@ test("rejects a configured chain ID other than Ethereum Mainnet fork chain ID 1"
   assert.ok(result.issues.includes("CONFIGURED_CHAIN_ID_MISMATCH:31337"));
   assert.equal(result.safeToReplaceEvmState, false);
 });
+
+test("rejects extra receipts that do not correspond to archived transactions", () => {
+  const baseline = blockRecord(10, hash(9));
+  baseline.receipts = [{
+    transactionHash: hash(777), blockHash: hash(10),
+    blockNumber: "0xa", status: "0x1", logs: []
+  }];
+  const archive = {
+    baselineNumber: 10, lastArchivedNumber: 10,
+    recordsByNumber: new Map([[10, baseline]])
+  };
+  const result = auditArchiveForRecovery({ archive });
+  assert.equal(result.ok, false);
+  assert.ok(result.issues.includes("ARCHIVE_RECEIPT_COUNT_MISMATCH:10"));
+});
