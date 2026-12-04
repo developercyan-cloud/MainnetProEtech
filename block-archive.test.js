@@ -217,3 +217,27 @@ test("treats latest and pending tags correctly in archived log queries", async (
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+test("uses an isolated testnet archive without reading or changing the legacy archive", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-testnet-archive-"));
+  try {
+    const legacyPath = path.join(dir, "anvil-block-archive.jsonl");
+    const legacyContents = '{"legacy":"keep untouched"}\\n';
+    fs.writeFileSync(legacyPath, legacyContents);
+    const f = fixtureRpc();
+    const archive = new BlockArchive({
+      dataDir: dir,
+      rpc: f.rpc,
+      archiveName: "anvil-testnet-block-archive.jsonl"
+    });
+    await archive.pollOnce();
+
+    assert.equal(fs.readFileSync(legacyPath, "utf8"), legacyContents);
+    assert.equal(archive.getStatus().archivedBlocks, 1);
+    assert.equal(fs.existsSync(path.join(dir, "anvil-testnet-block-archive.jsonl")), true);
+    assert.equal(fs.existsSync(path.join(dir, "anvil-testnet-block-archive.meta.json")), true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
