@@ -366,7 +366,7 @@ function inspectSnapshotFile(filePath, format) {
       result.formatValid = /^0x[0-9a-f]+$/i.test(state);
       result.stateBytes = result.formatValid ? Math.floor((state.length - 2) / 2) : null;
       result.metadataAvailable = false;
-    } else {
+    } else if (format === "legacy-json") {
       const parsed = JSON.parse(raw);
       const state = parsed?.state;
       result.formatValid = typeof state === "string" && /^0x[0-9a-f]+$/i.test(state);
@@ -377,6 +377,10 @@ function inspectSnapshotFile(filePath, format) {
       result.blockHash = typeof parsed?.blockHash === "string" && /^0x[0-9a-f]{64}$/i.test(parsed.blockHash)
         ? parsed.blockHash.toLowerCase() : null;
       result.metadataAvailable = result.blockNumber !== null && result.blockHash !== null;
+    } else {
+      result.formatValid = null;
+      result.metadataAvailable = false;
+      result.note = "Opaque Anvil state file; contents intentionally not parsed or returned";
     }
   } catch (err) {
     result.formatValid = false;
@@ -393,7 +397,7 @@ app.get("/admin/snapshot-audit", adminLimiter, requireAdmin, async (_req, res) =
     const snapshots = [
       inspectSnapshotFile(RPC_STATE_FILE, "rpc-hex"),
       inspectSnapshotFile(MANUAL_SNAPSHOT_FILE, "legacy-json"),
-      inspectSnapshotFile(STATE_FILE, "anvil-state-json")
+      inspectSnapshotFile(STATE_FILE, "opaque")
     ];
     return res.json({
       ok: true,
