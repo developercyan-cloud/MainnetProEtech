@@ -361,11 +361,22 @@ function inspectSnapshotFile(filePath, format) {
     result.sizeBytes = stat.size;
     result.modifiedAt = stat.mtime.toISOString();
     result.sha256 = createHash("sha256").update(raw).digest("hex");
-    if (format === "rpc-hex") {
-      const state = raw.trim();
-      result.formatValid = /^0x[0-9a-f]+$/i.test(state);
+    if (format === "rpc-envelope" || format === "legacy-json") {
+      const parsed = JSON.parse(raw);
+      const state = parsed?.state;
+      result.formatValid = typeof state === "string" && /^0x[0-9a-f]+$/i.test(state);
       result.stateBytes = result.formatValid ? Math.floor((state.length - 2) / 2) : null;
-      result.metadataAvailable = false;
+      result.savedAt = typeof parsed?.savedAt === "string" ? parsed.savedAt : null;
+      result.version = Number.isSafeInteger(parsed?.version) ? parsed.version : null;
+      result.blockNumber = typeof parsed?.blockNumber === "string" && /^0x[0-9a-f]+$/i.test(parsed.blockNumber)
+        ? Number(BigInt(parsed.blockNumber))
+        : Number.isSafeInteger(parsed?.blockNumber) ? parsed.blockNumber : null;
+      result.blockHash = typeof parsed?.blockHash === "string" && /^0x[0-9a-f]{64}$/i.test(parsed.blockHash)
+        ? parsed.blockHash.toLowerCase() : null;
+      result.chainId = Number.isSafeInteger(parsed?.chainId) ? parsed.chainId : null;
+      result.forkBaseline = Number.isSafeInteger(parsed?.forkBaseline) ? parsed.forkBaseline : null;
+      result.metadataAvailable = result.blockNumber !== null && result.blockHash !== null &&
+        result.chainId !== null && result.forkBaseline !== null;
     } else if (format === "legacy-json") {
       const parsed = JSON.parse(raw);
       const state = parsed?.state;
@@ -395,7 +406,7 @@ app.get("/admin/snapshot-audit", adminLimiter, requireAdmin, async (_req, res) =
     const activeBlock = await rpc("eth_getBlockByNumber", [activeHex, false]);
     const archiveStatus = blockArchive?.getStatus?.() || {};
     const snapshots = [
-      inspectSnapshotFile(RPC_STATE_FILE, "rpc-hex"),
+      inspectSnapshotFile(RPC_STATE_FILE, "rpc-envelope"),
       inspectSnapshotFile(MANUAL_SNAPSHOT_FILE, "legacy-json"),
       inspectSnapshotFile(STATE_FILE, "opaque")
     ];
