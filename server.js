@@ -352,6 +352,78 @@ function requireAdmin(req, res, next) {
   next();
 }
 
+function inspectSnapshotFile(filePath, format) {
+  const result = { file: path.basename(filePath), exists: fs.existsSync(filePath) };
+  if (!result.exists) return result;
+  try {
+    const stat = fs.statSync(filePath);
+    const raw = fs.readFileSync(filePath, "utf8");
+    result.sizeBytes = stat.size;
+    result.modifiedAt = stat.mtime.toISOString();
+    result.sha256 = createHash("sha256").update(raw).digest("hex");
+    if (format === "rpc-hex") {
+      const state = raw.trim();
+      result.formatValid = /^0x[0-9a-f]+$/i.test(state);
+      result.stateBytes = result.formatValid ? Math.floor((state.length - 2) / 2) : null;
+      result.metadataAvailable = false;
+    } else if (format === "legacy-json") {
+      const parsed = JSON.parse(raw);
+      const state = parsed?.state;
+      result.formatValid = typeof state === "string" && /^0x[0-9a-f]+$/i.test(state);
+      result.stateBytes = result.formatValid ? Math.floor((state.length - 2) / 2) : null;
+      result.savedAt = typeof parsed?.savedAt === "string" ? parsed.savedAt : null;
+      result.blockNumber = typeof parsed?.blockNumber === "string" && /^0x[0-9a-f]+$/i.test(parsed.blockNumber)
+        ? Number(BigInt(parsed.blockNumber)) : null;
+      result.blockHash = typeof parsed?.blockHash === "string" && /^0x[0-9a-f]{64}$/i.test(parsed.blockHash)
+        ? parsed.blockHash.toLowerCase() : null;
+      result.metadataAvailable = result.blockNumber !== null && result.blockHash !== null;
+    } else {
+      result.formatValid = null;
+      result.metadataAvailable = false;
+      result.note = "Opaque Anvil state file; contents intentionally not parsed or returned";
+    }
+  } catch (err) {
+    result.formatValid = false;
+    result.readError = String(err.message || "Unreadable snapshot").slice(0, 200);
+  }
+  return result;
+}
+
+app.get("/admin/snapshot-audit", adminLimiter, requireAdmin, async (_req, res) => {
+  try {
+    const activeHex = await rpc("eth_blockNumber");
+    const activeBlock = await rpc("eth_getBlockByNumber", [activeHex, false]);
+    const archiveStatus = blockArchive?.getStatus?.() || {};
+    const snapshots = [
+      inspectSnapshotFile(RPC_STATE_FILE, "rpc-hex"),
+      inspectSnapshotFile(MANUAL_SNAPSHOT_FILE, "legacy-json"),
+      inspectSnapshotFile(STATE_FILE, "opaque")
+    ];
+    return res.json({
+      ok: true,
+      readOnly: true,
+      stateFilesModified: false,
+      chainId: Number.parseInt(await rpc("eth_chainId"), 16),
+      forkBaseline: blockArchive?.baselineNumber ?? null,
+      archiveFile: blockArchive?.file ? path.basename(blockArchive.file) : null,
+      archiveTip: blockArchive?.lastArchivedNumber ?? null,
+      archiveTipHash: blockArchive?.lastArchivedHash ?? null,
+      activeBlock: Number(BigInt(activeHex)),
+      activeBlockHash: activeBlock?.hash || null,
+      recoveryBlocked,
+      recoveryError,
+      snapshots
+    });
+  } catch (err) {
+    return res.status(500).json({
+      ok: false,
+      readOnly: true,
+      stateFilesModified: false,
+      error: String(err.message || "Snapshot audit failed").slice(0, 500)
+    });
+  }
+});
+
 app.get("/admin/recovery-audit", adminLimiter, requireAdmin, async (_req, res) => {
   try {
     const report = auditArchiveForRecovery({ archive: blockArchive, expectedChainId: 1, configuredChainId: CHAIN_ID });
