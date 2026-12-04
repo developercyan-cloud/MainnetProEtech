@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main, fix/block-all-writes-during-recovery]
   push:
-    branches: [fix/verified-archive-recovery-preflight]
+    branches: [fix/verified-archive-recovery-preflight-v2]
 
 permissions:
   contents: read
