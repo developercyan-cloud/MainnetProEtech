@@ -6,12 +6,13 @@
  * anvil_setBalance), so a complete transaction archive alone is not proof
  * that replaying transactions can reproduce the full EVM state.
  */
-export function auditArchiveForRecovery({ archive, expectedChainId = 1 }) {
+export function auditArchiveForRecovery({ archive, expectedChainId = 1, configuredChainId = expectedChainId }) {
   const baseline = archive?.baselineNumber;
   const tip = archive?.lastArchivedNumber;
   const records = archive?.recordsByNumber;
 
   const issues = [];
+  if (configuredChainId !== expectedChainId) issues.push(`CONFIGURED_CHAIN_ID_MISMATCH:${configuredChainId}`);
   const blocks = [];
   const transactions = [];
   const nonceBySender = new Map();
@@ -24,8 +25,8 @@ export function auditArchiveForRecovery({ archive, expectedChainId = 1 }) {
       tip: tip ?? null,
       blocksChecked: 0,
       transactionsChecked: 0,
-      issues: ["ARCHIVE_METADATA_INCOMPLETE"],
-      transactionReplayCandidate: false,
+      issues: [...issues, "ARCHIVE_METADATA_INCOMPLETE"],
+      archiveStructurallyConsistent: false,
       safeToReplaceEvmState: false,
       stateMutationCoverage: "not_recorded",
       warning: "This audit is read-only. The block archive does not capture direct Anvil state mutations."
@@ -51,11 +52,13 @@ export function auditArchiveForRecovery({ archive, expectedChainId = 1 }) {
     blocks.push({ number, hash: block.hash, parentHash: block.parentHash });
 
     const receipts = Array.isArray(record.receipts) ? record.receipts : [];
+    const blockTransactions = Array.isArray(block.transactions) ? block.transactions : [];
+    if (receipts.length !== blockTransactions.length) issues.push(`ARCHIVE_RECEIPT_COUNT_MISMATCH:${number}`);
     const receiptsByHash = new Map(receipts.map(receipt =>
       [String(receipt?.transactionHash || "").toLowerCase(), receipt]
     ));
 
-    for (const tx of Array.isArray(block.transactions) ? block.transactions : []) {
+    for (const tx of blockTransactions) {
       if (!tx || typeof tx !== "object" || !tx.hash) {
         issues.push(`ARCHIVE_TRANSACTION_NOT_FULL_OBJECT:${number}`);
         continue;
@@ -123,9 +126,10 @@ export function auditArchiveForRecovery({ archive, expectedChainId = 1 }) {
     blocks,
     transactions,
     issues,
-    transactionReplayCandidate: structuralOk,
+    archiveStructurallyConsistent: structuralOk,
+    transactionReplayCandidate: false,
     safeToReplaceEvmState: false,
     stateMutationCoverage: "not_recorded",
-    warning: "A structurally valid transaction archive is not proof of complete EVM state. Direct Anvil state mutations are not represented in block/receipt records. Do not replay or replace a snapshot based on this report alone."
+    warning: "This report checks archive structure and signature-field presence, not cryptographic signature validity or complete EVM state. Direct Anvil state mutations are not represented in block/receipt records. Transaction replay is not authorized by this report."
   };
 }
