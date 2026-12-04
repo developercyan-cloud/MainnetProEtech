@@ -20,14 +20,15 @@ const blockRecord = (number, parentHash, txs = []) => {
   return { block: { number: "0x" + number.toString(16), hash: blockHash, parentHash, transactions }, receipts };
 };
 const makeArchive = records => {
-  const first = records[0];
-  const last = records[records.length - 1];
-  const baselineNumber = Number(BigInt(first.block.number));
-  const lastArchivedNumber = Number(BigInt(last.block.number));
+  // The archive index key is independent of the block payload so malformed
+  // payload fields can be tested without the fixture itself throwing.
+  const baselineNumber = Number(records[0].index ?? Number(BigInt(records[0].block.number)));
+  const lastArchivedNumber = Number(records[records.length - 1].index ?? Number(BigInt(records[records.length - 1].block.number)));
+  const indexed = records.map(record => [Number(record.index ?? Number(BigInt(record.block.number))), record]);
   return {
     baselineNumber, lastArchivedNumber,
-    baselineHash: first.block.hash, lastArchivedHash: last.block.hash,
-    recordsByNumber: new Map(records.map(record => [Number(BigInt(record.block.number)), record]))
+    baselineHash: records[0].block.hash, lastArchivedHash: records[records.length - 1].block.hash,
+    recordsByNumber: new Map(indexed)
   };
 };
 
@@ -97,7 +98,12 @@ test("returns a failed audit instead of throwing on malformed block and transact
   const baseline = blockRecord(10, hash(9), [{ nonce: 1, hash: hash(101) }]);
   baseline.block.number = "not-hex";
   baseline.block.transactions[0].nonce = "not-hex";
-  const result = auditArchiveForRecovery({ archive: makeArchive([baseline]) });
+  const archive = {
+    baselineNumber: 10, lastArchivedNumber: 10,
+    baselineHash: baseline.block.hash, lastArchivedHash: baseline.block.hash,
+    recordsByNumber: new Map([[10, baseline]])
+  };
+  const result = auditArchiveForRecovery({ archive });
   assert.equal(result.ok, false);
   assert.ok(result.issues.includes("ARCHIVE_BLOCK_NUMBER_MISMATCH:10"));
   assert.ok(result.issues.some(issue => issue.startsWith("TRANSACTION_NONCE_MISSING:")));
