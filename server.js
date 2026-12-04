@@ -12,6 +12,7 @@ import { persistAnvilRpcState, restoreAnvilRpcState } from "./anvil-state-persis
 import { buildAnvilArgs } from "./anvil-start.js";
 import { createRecoveryWriteGuard } from "./recovery-write-guard.js";
 import { auditArchiveForRecovery } from "./archive-recovery-audit.js";
+import { auditedAnvilMutation } from "./anvil-state-mutation-audit.js";
 
 const PORT = Number(process.env.PORT || 3000);
 const ANVIL_HOST = process.env.ANVIL_HOST || "127.0.0.1";
@@ -22,6 +23,7 @@ const STATE_FILE = path.join(DATA_DIR, "anvil-state.json");
 const MANUAL_SNAPSHOT_FILE = path.join(DATA_DIR, "manual-anvil-dump.json");
 const RPC_STATE_FILE = path.join(DATA_DIR, "anvil-rpc-state.hex");
 const TRANSFER_LOG_FILE = path.join(DATA_DIR, "usdt-transfer-audit.jsonl");
+const STATE_MUTATION_AUDIT_FILE = path.join(DATA_DIR, "anvil-state-mutations.jsonl");
 const FORK_URL = process.env.ETHEREUM_RPC_URL;
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN;
 const USDT = "0xdAC17F958D2ee523a2206206994597C13D831ec7";
@@ -474,7 +476,11 @@ app.post("/admin/transfer-usdt", adminLimiter, requireAdmin, requireRecoveryRead
 
     const nativeBefore = BigInt(await rpc("eth_getBalance", [from, "latest"]));
     if (nativeBefore < 10n ** 16n) {
-      await rpc("anvil_setBalance", [from, hexWord(5n * 10n ** 18n)]);
+      await auditedAnvilMutation({
+        filePath: STATE_MUTATION_AUDIT_FILE, rpc, method: "anvil_setBalance",
+        params: [from, hexWord(5n * 10n ** 18n)],
+        context: { reason: "transfer-gas-topup", address: from, previousBalance: "0x" + nativeBefore.toString(16) }
+      });
     }
 
     // Persist intent before any transaction submission. This also prevents a retry
@@ -684,13 +690,21 @@ app.post("/admin/fund-usdt", adminLimiter, requireAdmin, requireRecoveryReady, a
       for (let slotIndex = 0; slotIndex <= 40; slotIndex++) {
         const slot = mappingSlot(address, slotIndex);
         const previous = await rpc("eth_getStorageAt", [USDT, slot, "latest"]);
-        await rpc("anvil_setStorageAt", [USDT, slot, hexWord(target)]);
+        await auditedAnvilMutation({
+          filePath: STATE_MUTATION_AUDIT_FILE, rpc, method: "anvil_setStorageAt",
+          params: [USDT, slot, hexWord(target)],
+          context: { reason: "fund-usdt-balance-probe", address: address.toLowerCase(), slotIndex, previousValue: previous }
+        });
         const observed = await tokenBalanceRaw(address);
         if (observed === target) {
           funded = true;
           break;
         }
-        await rpc("anvil_setStorageAt", [USDT, slot, previous]);
+        await auditedAnvilMutation({
+            filePath: STATE_MUTATION_AUDIT_FILE, rpc, method: "anvil_setStorageAt",
+            params: [USDT, slot, previous],
+            context: { reason: "fund-usdt-balance-probe-rollback", address: address.toLowerCase(), slotIndex, previousValue: hexWord(target) }
+          });
       }
       if (!funded) {
         return res.status(500).json({
@@ -701,7 +715,12 @@ app.post("/admin/fund-usdt", adminLimiter, requireAdmin, requireRecoveryReady, a
     }
 
     const gasWei = BigInt(Math.floor(gas * 1e6)) * 10n ** 12n;
-    await rpc("anvil_setBalance", [address, hexWord(gasWei)]);
+    const nativeBalanceBeforeFunding = await rpc("eth_getBalance", [address, "latest"]);
+    await auditedAnvilMutation({
+      filePath: STATE_MUTATION_AUDIT_FILE, rpc, method: "anvil_setBalance",
+      params: [address, hexWord(gasWei)],
+      context: { reason: "fund-usdt-gas-allocation", address: address.toLowerCase(), previousBalance: nativeBalanceBeforeFunding }
+    });
     const after = await tokenBalanceRaw(address);
     if (after !== target) return res.status(500).json({ error: "Post-funding balance verification failed" });
 
