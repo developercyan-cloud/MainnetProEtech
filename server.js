@@ -217,7 +217,10 @@ app.get("/health", async (_req, res) => {
       stateFileConfigured: STATE_FILE,
       forkConfigured: Boolean(FORK_URL),
       testnetMode: TESTNET_MODE,
-      blockArchive: blockArchive?.getStatus() || { ready: false }
+      blockArchive: blockArchive?.getStatus() || { ready: false },
+      recommendedFirstBlock: Number.isSafeInteger(blockArchive?.baselineNumber)
+        ? blockArchive.baselineNumber + 1
+        : null
     });
   } catch {
     res.status(503).json({ ok: false, error: "Anvil RPC unavailable" });
