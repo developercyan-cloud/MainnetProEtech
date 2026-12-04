@@ -16,7 +16,7 @@ import { auditArchiveForRecovery } from "./archive-recovery-audit.js";
 const PORT = Number(process.env.PORT || 3000);
 const ANVIL_HOST = process.env.ANVIL_HOST || "127.0.0.1";
 const ANVIL_PORT = Number(process.env.ANVIL_PORT || 8545);
-const CHAIN_ID = Number(process.env.CHAIN_ID || 31337);
+const CHAIN_ID = Number(process.env.CHAIN_ID || 1);
 const DATA_DIR = process.env.DATA_DIR || "/data";
 const STATE_FILE = path.join(DATA_DIR, "anvil-state.json");
 const MANUAL_SNAPSHOT_FILE = path.join(DATA_DIR, "manual-anvil-dump.json");
