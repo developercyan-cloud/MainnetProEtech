@@ -297,7 +297,8 @@ async function handlePublicRpcItem(item) {
         const requestedTo = toNumber(filter.toBlock);
         // The archive starts AFTER the baseline. Preserve upstream fork logs
         // before the baseline, use the durable archive for locally mined blocks,
-        // and query Anvil only for the unarchived live tail.        if (requestedFrom <= baseline) {
+        // and query Anvil only for the unarchived live tail.
+        if (requestedFrom <= baseline) {
           await runLiveRange(requestedFrom, Math.min(requestedTo ?? baseline, baseline));
         }
         const archiveFrom = Math.max(requestedFrom, baseline + 1);
@@ -596,7 +597,8 @@ app.post("/admin/transfer-usdt", adminLimiter, requireAdmin, requireRecoveryRead
     const [balanceAfter, recipientBalanceAfter] = await Promise.all([tokenBalanceRaw(from), tokenBalanceRaw(to)]);
     if (balanceAfter !== balanceBefore - amountRaw || recipientBalanceAfter !== recipientBalanceBefore + amountRaw) {
       auditRecord = { ...auditRecord, status: "balance_verification_failed", txHash, blockNumber: receipt.blockNumber || null,
-        balanceAfterRaw: balanceAfter.toString(), recipientBalanceAfterRaw: recipientBalanceAfter.toString() };      appendTransferAudit(auditRecord);
+        balanceAfterRaw: balanceAfter.toString(), recipientBalanceAfterRaw: recipientBalanceAfter.toString() };
+      appendTransferAudit(auditRecord);
       throw httpError(502, "POST_TRANSFER_BALANCE_MISMATCH", "The Transfer event was found, but the final token balances do not match the expected exact debit and credit. Manual review is required.", { txHash });
     }
 
@@ -737,13 +739,13 @@ app.post("/admin/fund-eth", adminLimiter, requireAdmin, requireRecoveryReady, as
     // Accept a decimal ETH amount with at most 18 fractional digits.
     // This endpoint sets the account balance; it does not add to the current balance.
     const amountText = String(amount ?? "").trim();
-    if (!/^\\d{1,5}(?:\\.\\d{1,18})?$/.test(amountText)) {
+    if (!/^\d{1,5}(?:\.\d{1,18})?$/.test(amountText)) {
       return res.status(400).json({ error: "amount must be a decimal ETH value with up to 18 decimals" });
     }
     const [whole, fraction = ""] = amountText.split(".");
     const amountWei = BigInt(whole) * (10n ** 18n) +
       BigInt((fraction + "0".repeat(18)).slice(0, 18));
-    if (amountWei < 0n || amountWei > 10000n * (10n ** 18n)) {
+    if (amountWei > 10000n * (10n ** 18n)) {
       return res.status(400).json({ error: "amount must be between 0 and 10000 ETH" });
     }
 
