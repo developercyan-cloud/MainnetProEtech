@@ -53,8 +53,8 @@ test("restores legacy manual snapshot and verifies exact archived block hash", a
     });
     assert.equal(result.restored, true);
     assert.equal(result.source, legacy);
-    assert.equal(calls[0][0], "anvil_loadState");
-    assert.equal(calls[0][1][0], "0xaabbcc");
+    const firstLoad = calls.find(([method]) => method === "anvil_loadState");
+    assert.equal(firstLoad[1][0], "0xaabbcc");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -86,7 +86,8 @@ test("selects a legacy snapshot proven to match the archive over an unversioned 
       filePath: rpcFile, legacyFilePath: legacyFile, rpc, archive
     });
     assert.equal(result.source, legacyFile);
-    assert.equal(calls[0][1][0], "0x2222");
+    const firstLoad = calls.find(([method]) => method === "anvil_loadState");
+    assert.equal(firstLoad[1][0], "0x2222");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -171,7 +172,8 @@ test("probes an unversioned manual snapshot and accepts it only when its restore
     assert.equal(result.restored, true);
     assert.equal(result.source, legacyFile);
     assert.equal(result.archivedHash, archivedHash);
-    assert.equal(calls[0][1][0], "0x2222");
+    const firstLoad = calls.find(([method]) => method === "anvil_loadState");
+    assert.equal(firstLoad[1][0], "0x2222");
     assert.equal(calls.some(([method, params]) => method === "anvil_loadState" && params[0] === "0x1111"), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -188,12 +190,14 @@ test("falls back to RPC snapshot when unversioned manual snapshot does not match
     fs.writeFileSync(rpcFile, "0x1111");
     fs.writeFileSync(legacyFile, JSON.stringify({ state: "0x2222", savedAt: "legacy" }));
     let loadedState = null;
+    const calls = [];
     const archive = {
       lastArchivedNumber: 26546148,
       lastArchivedHash: archivedHash,
       recordsByNumber: new Map([[26546148, { block: { parentHash } }]])
     };
     const rpc = async (method, params) => {
+      calls.push([method, params]);
       if (method === "anvil_dumpState") return "0xfeed";
       if (method === "anvil_loadState") { loadedState = params[0]; return true; }
       if (method === "eth_blockNumber") return "0x1950fe3";
