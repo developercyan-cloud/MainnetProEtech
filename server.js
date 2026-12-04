@@ -705,7 +705,7 @@ function amountRawGuard(value) {
 
 app.post("/admin/snapshot", adminLimiter, requireAdmin, requireRecoveryReady, async (_req, res) => {
   try {
-    const state = await rpc("anvil_dumpState");
+    const state = await rpc("anvil_dumpState", [true]);
     const tmp = `${MANUAL_SNAPSHOT_FILE}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify({ state }, null, 2), { mode: 0o600 });
     fs.renameSync(tmp, MANUAL_SNAPSHOT_FILE);
@@ -799,7 +799,7 @@ async function shutdown(signal) {
   }
   try {
     if (recoveryBlocked) throw new Error("RECOVERY_BLOCKED: refusing to archive or persist an unreconciled Anvil state");
-    const [state, latestHex] = await Promise.all([rpc("anvil_dumpState"), rpc("eth_blockNumber")]);
+    const [state, latestHex] = await Promise.all([rpc("anvil_dumpState", [true]), rpc("eth_blockNumber")]);
     const latestBlock = await rpc("eth_getBlockByNumber", [latestHex, false]);
     if (!latestBlock?.hash) throw new Error("Cannot verify Anvil head before state persistence");
     if (blockArchive) {
