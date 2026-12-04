@@ -129,6 +129,19 @@ export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, arch
     return { restored: false, source: null };
   }
 
+  // anvil_loadState mutates the live Anvil process. Capture its pre-probe
+  // state first so every failed candidate can be rolled back in memory.
+  // If this safety snapshot cannot be captured, do not load any candidate.
+  let preProbeState;
+  try {
+    preProbeState = await rpc("anvil_dumpState", [true]);
+    if (typeof preProbeState !== "string" || !/^0x[0-9a-f]+$/i.test(preProbeState)) {
+      throw new Error("anvil_dumpState returned an invalid state payload");
+    }
+  } catch (err) {
+    throw new Error(`ANVIL_RECOVERY_BASELINE_CAPTURE_FAILED: ${String(err?.message || err)}`);
+  }
+
   const failures = [];
   for (const candidate of candidates) {
     try {
@@ -142,13 +155,12 @@ export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, arch
     }
   }
 
-  // Leave the known RPC snapshot active after failed probes. Do not write or
-  // mutate any persistent file while testing candidate snapshots.
-  if (rpcSnapshot && candidates[candidates.length - 1]?.source !== filePath) {
-    try { await rpc("anvil_loadState", [rpcSnapshot.state]); }
-    catch (err) {
-      failures.push(`ANVIL_RPC_STATE_ROLLBACK_FAILED: ${err.message}`);
-    }
+  // Restore the exact in-memory state that was active before probing. Never
+  // leave the last failed candidate loaded, and never rewrite persistent files.
+  try {
+    await rpc("anvil_loadState", [preProbeState]);
+  } catch (err) {
+    failures.push(`ANVIL_RECOVERY_BASELINE_ROLLBACK_FAILED: ${String(err?.message || err)}`);
   }
 
   throw new Error(`ANVIL_RECOVERY_NO_VERIFIED_SNAPSHOT: ${failures.join(" || ")}`);
