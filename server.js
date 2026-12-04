@@ -361,7 +361,7 @@ function inspectSnapshotFile(filePath, format) {
     result.sizeBytes = stat.size;
     result.modifiedAt = stat.mtime.toISOString();
     result.sha256 = createHash("sha256").update(raw).digest("hex");
-    if (format === "rpc-envelope" || format === "legacy-json") {
+    if (format === "rpc-envelope") {
       const parsed = JSON.parse(raw);
       const state = parsed?.state;
       result.formatValid = typeof state === "string" && /^0x[0-9a-f]+$/i.test(state);
