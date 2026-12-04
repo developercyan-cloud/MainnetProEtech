@@ -4,7 +4,7 @@ Servicio separado para pruebas EVM. No modifica el backend FastAPI, `static/app.
 
 ## Qué incluye
 - Anvil/Foundry ejecutando una bifurcación de Ethereum Mainnet.
-- Chain ID de prueba `31337`.
+- Chain ID configurado `1` para mantener la identidad de la bifurcación de Ethereum Mainnet.
 - RPC HTTPS detrás del dominio público de Railway, mediante una pasarela que permite solo métodos JSON-RPC de Ethereum necesarios para wallets.
 - Métodos `anvil_*`, `hardhat_*`, `evm_*`, `personal_*` y `eth_sendTransaction` NO se exponen públicamente.
 - Endpoint administrativo con bearer token para acreditar saldo de prueba en el contrato original de USDT de Ethereum dentro del fork, validando el resultado de `balanceOf`.
@@ -27,7 +27,7 @@ La bifurcación requiere un proveedor RPC de Ethereum Mainnet. Su plan puede ten
 4. Configura estas variables:
    - `ETHEREUM_RPC_URL`: URL RPC de Ethereum Mainnet de un proveedor de tu elección.
    - `ADMIN_TOKEN`: secreto aleatorio de 32+ caracteres.
-   - `CHAIN_ID`: `31337` (por defecto).
+   - `CHAIN_ID`: `1` (obligatorio para este entorno).
    - `DATA_DIR`: `/data` (por defecto).
    - `RPC_RATE_LIMIT_PER_MINUTE`: `300` (opcional).
 5. Genera un dominio HTTPS público para el servicio.
@@ -38,7 +38,7 @@ La bifurcación requiere un proveedor RPC de Ethereum Mainnet. Su plan puede ten
 Añade una red personalizada:
 - Nombre: `ProEshop Virtual Ethereum`
 - RPC URL: `https://TU-DOMINIO-RAILWAY.up.railway.app/rpc`
-- Chain ID: `31337`
+- Chain ID: `1`
 - Símbolo: `ETH`
 - Explorador: dejar vacío
 
@@ -74,7 +74,19 @@ curl -X POST https://TU-DOMINIO-RAILWAY.up.railway.app/rpc \
   -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}'
 ```
-El Chain ID debe ser `0x7a69` (31337).
+El Chain ID debe ser `0x1` (31337).
+
+
+## Diagnóstico de recuperación (solo lectura)
+
+Mientras exista una discrepancia entre el estado Anvil y el archivo histórico, las escrituras y el envío de transacciones permanecen bloqueados. Para auditar el archivo sin modificar snapshots ni datos persistentes:
+
+```bash
+curl "https://TU-DOMINIO-RAILWAY.up.railway.app/admin/recovery-audit" \
+  -H "Authorization: Bearer TU_ADMIN_TOKEN"
+```
+
+El informe comprueba continuidad de bloques, referencias de transacciones, presencia de campos de firma, Chain ID y correspondencia de recibos/nonces. **No verifica criptográficamente las firmas ni reconstruye el estado EVM**. El archivo de bloques no registra cambios directos de almacenamiento/saldos hechos mediante métodos administrativos de Anvil; por eso el informe nunca autoriza por sí solo reproducir transacciones ni reemplazar snapshots. Mantén intacto `/data` hasta contar con una estrategia de recuperación verificada.
 
 ## Compatibilidad con ProEshop
-Esta implementación está aislada y no modifica el backend actual. La configuración de red en la interfaz WalletConnect requerirá una modificación posterior de la configuración de redes en `static/app.js` para agregar el Chain ID `31337` y mostrar el saldo en esta red. No reemplaces los archivos actuales sin probar primero la conexión en un entorno de staging.
+Esta implementación está aislada y no modifica el backend actual. La configuración de red en la interfaz WalletConnect requerirá una modificación posterior de la configuración de redes en `static/app.js` para agregar el Chain ID `1` y mostrar el saldo en esta red. No reemplaces los archivos actuales sin probar primero la conexión en un entorno de staging.
