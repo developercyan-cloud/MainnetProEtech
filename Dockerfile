@@ -18,6 +18,7 @@ COPY block-archive.js ./block-archive.js
 COPY anvil-state-persistence.js ./anvil-state-persistence.js
 COPY anvil-start.js ./anvil-start.js
 COPY rpc-batch.js ./rpc-batch.js
+COPY recovery-write-guard.js ./recovery-write-guard.js
 COPY README.md ./README.md
 
 ENV NODE_ENV=production
