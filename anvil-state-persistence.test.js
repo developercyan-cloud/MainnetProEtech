@@ -39,7 +39,8 @@ test("restores legacy manual snapshot and verifies exact archived block hash", a
     const archive = { lastArchivedNumber: 99, lastArchivedHash: "0x" + "a".repeat(64) };
     const rpc = async (method, params) => {
       calls.push([method, params]);
-      if (method === "anvil_dumpState") return "0xfeed";
+      if (method === "evm_snapshot") return "0x1";
+      if (method === "evm_revert") return true;
       if (method === "anvil_loadState") return true;
       if (method === "eth_blockNumber") return "0x63";
       if (method === "eth_getBlockByNumber") return { hash: archive.lastArchivedHash };
@@ -76,7 +77,8 @@ test("selects a legacy snapshot proven to match the archive over an unversioned 
     const archive = { lastArchivedNumber: 99, lastArchivedHash: archivedHash };
     const rpc = async (method, params) => {
       calls.push([method, params]);
-      if (method === "anvil_dumpState") return "0xfeed";
+      if (method === "evm_snapshot") return "0x1";
+      if (method === "evm_revert") return true;
       if (method === "anvil_loadState") return true;
       if (method === "eth_blockNumber") return "0x63";
       if (method === "eth_getBlockByNumber") return { hash: archivedHash };
@@ -106,7 +108,8 @@ test("fails closed and reports parent relationship when snapshot is behind archi
       recordsByNumber: new Map([[100, { block: { parentHash: activeHash } }]])
     };
     const rpc = async method => {
-      if (method === "anvil_dumpState") return "0xfeed";
+      if (method === "evm_snapshot") return "0x1";
+      if (method === "evm_revert") return true;
       if (method === "anvil_loadState") return true;
       if (method === "eth_blockNumber") return "0x63";
       if (method === "eth_getBlockByNumber") return { hash: activeHash };
@@ -128,7 +131,8 @@ test("fails closed when restored state diverges from the archive", async () => {
     fs.writeFileSync(target, "0x1234");
     const archive = { lastArchivedNumber: 99, lastArchivedHash: "0x" + "a".repeat(64) };
     const rpc = async method => {
-      if (method === "anvil_dumpState") return "0xfeed";
+      if (method === "evm_snapshot") return "0x1";
+      if (method === "evm_revert") return true;
       if (method === "anvil_loadState") return true;
       if (method === "eth_blockNumber") return "0x63";
       if (method === "eth_getBlockByNumber") return { hash: "0x" + "b".repeat(64) };
@@ -159,7 +163,8 @@ test("probes an unversioned manual snapshot and accepts it only when its restore
     };
     const rpc = async (method, params) => {
       calls.push([method, params]);
-      if (method === "anvil_dumpState") return "0xfeed";
+      if (method === "evm_snapshot") return "0x1";
+      if (method === "evm_revert") return true;
       if (method === "anvil_loadState") { loadedState = params[0]; return true; }
       if (method === "eth_blockNumber") return loadedState === "0x2222" ? "0x1950fe4" : "0x1950fe3";
       if (method === "eth_getBlockByNumber") {
@@ -198,7 +203,8 @@ test("falls back to RPC snapshot when unversioned manual snapshot does not match
     };
     const rpc = async (method, params) => {
       calls.push([method, params]);
-      if (method === "anvil_dumpState") return "0xfeed";
+      if (method === "evm_snapshot") return "0x1";
+      if (method === "evm_revert") return true;
       if (method === "anvil_loadState") { loadedState = params[0]; return true; }
       if (method === "eth_blockNumber") return "0x1950fe3";
       if (method === "eth_getBlockByNumber") return { hash: parentHash };
@@ -208,8 +214,9 @@ test("falls back to RPC snapshot when unversioned manual snapshot does not match
       () => restoreAnvilRpcState({ filePath: rpcFile, legacyFilePath: legacyFile, rpc, archive }),
       /ANVIL_RECOVERY_NO_VERIFIED_SNAPSHOT.*active_is_archived_parent/
     );
-    assert.equal(loadedState, "0xfeed");
-    assert.ok(calls.some(([method, params]) => method === "anvil_loadState" && params[0] === "0xfeed"));
+    assert.equal(loadedState, "0x1111");
+    assert.ok(calls.some(([method, params]) => method === "evm_revert" && params[0] === "0x1"));
+    assert.equal(calls.some(([method, params]) => method === "anvil_loadState" && params[0] === "0xfeed"), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -224,7 +231,7 @@ test("does not load candidate snapshots when the pre-probe safety snapshot canno
     const calls = [];
     const rpc = async (method, params) => {
       calls.push([method, params]);
-      if (method === "anvil_dumpState") throw new Error("dump unavailable");
+      if (method === "evm_snapshot") throw new Error("snapshot unavailable");
       if (method === "anvil_loadState") return true;
       throw new Error("Unexpected RPC method " + method);
     };
