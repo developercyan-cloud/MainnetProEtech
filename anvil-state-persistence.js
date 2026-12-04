@@ -143,7 +143,8 @@ export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, arch
   }
 
   const failures = [];
-  for (const candidate of candidates) {
+  for (let index = 0; index < candidates.length; index += 1) {
+    const candidate = candidates[index];
     try {
       await rpc("anvil_loadState", [candidate.snapshot.state]);
       const verified = await verifyLoadedSnapshot({
@@ -153,15 +154,31 @@ export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, arch
     } catch (err) {
       failures.push(String(err?.message || err));
     }
-  }
 
-  // Revert the whole EVM snapshot. Do not use anvil_loadState here: it merges
-  // state and can leave candidate-only accounts or storage behind.
-  try {
-    const reverted = await rpc("evm_revert", [preProbeSnapshotId]);
-    if (reverted !== true) throw new Error("evm_revert returned false");
-  } catch (err) {
-    failures.push(`ANVIL_RECOVERY_BASELINE_ROLLBACK_FAILED: ${String(err?.message || err)}`);
+    // evm_revert consumes its snapshot. Revert after EVERY failed candidate
+    // before probing the next one, otherwise candidate state can contaminate
+    // the next candidate and make its verification meaningless.
+    try {
+      const reverted = await rpc("evm_revert", [preProbeSnapshotId]);
+      if (reverted !== true) throw new Error("evm_revert returned false");
+    } catch (err) {
+      throw new Error(
+        `ANVIL_RECOVERY_BASELINE_ROLLBACK_FAILED: ${String(err?.message || err)}; ${failures.join(" || ")}`
+      );
+    }
+
+    if (index < candidates.length - 1) {
+      try {
+        preProbeSnapshotId = await rpc("evm_snapshot");
+        if (typeof preProbeSnapshotId !== "string" || !/^0x[0-9a-f]+$/i.test(preProbeSnapshotId)) {
+          throw new Error("evm_snapshot returned an invalid snapshot id after rollback");
+        }
+      } catch (err) {
+        throw new Error(
+          `ANVIL_RECOVERY_BASELINE_CAPTURE_FAILED: ${String(err?.message || err)}; ${failures.join(" || ")}`
+        );
+      }
+    }
   }
 
   throw new Error(`ANVIL_RECOVERY_NO_VERIFIED_SNAPSHOT: ${failures.join(" || ")}`);
