@@ -10,6 +10,7 @@ import { BlockArchive } from "./block-archive.js";
 import { processRpcBatch, MAX_RPC_BATCH_ITEMS } from "./rpc-batch.js";
 import { persistAnvilRpcState, restoreAnvilRpcState } from "./anvil-state-persistence.js";
 import { buildAnvilArgs } from "./anvil-start.js";
+import { createRecoveryWriteGuard } from "./recovery-write-guard.js";
 
 const PORT = Number(process.env.PORT || 3000);
 const ANVIL_HOST = process.env.ANVIL_HOST || "127.0.0.1";
@@ -78,9 +79,12 @@ loadTransferAudit();
 
 let anvil;
 let blockArchive;
+let recoveryBlocked = false;
+let recoveryError = null;
 let shuttingDown = false;
 let transferInProgress = false;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const requireRecoveryReady = createRecoveryWriteGuard(() => ({ blocked: recoveryBlocked, error: recoveryError }));
 
 function startAnvil(forkBlockNumber = null) {
   const args = buildAnvilArgs({
@@ -193,6 +197,9 @@ app.get("/", (_req, res) => res.json({
 }));
 
 app.get("/health", async (_req, res) => {
+  if (recoveryBlocked) {
+    return res.status(503).json({ ok: false, status: "recovery_blocked", error: recoveryError });
+  }
   try {
     const [chainId, blockNumber] = await Promise.all([
       rpc("eth_chainId"), rpc("eth_blockNumber")
@@ -211,6 +218,8 @@ app.get("/health", async (_req, res) => {
 });
 
 app.post("/rpc", publicLimiter, async (req, res) => {
+  // During blocked recovery, expose only read-only RPC backed by the durable archive
+  // and current Anvil state. Never accept transaction submissions until recovery clears.
   const payload = req.body;
   if (Array.isArray(payload)) {
     if (payload.length === 0) {
@@ -238,6 +247,10 @@ async function handlePublicRpcItem(item) {
   if (!PUBLIC_METHODS.has(item.method)) {
     return item.id === undefined ? null :
       rpcError(item.id, -32601, "Method is not available through the public RPC gateway");
+  }
+  if (recoveryBlocked && item.method === "eth_sendRawTransaction") {
+    return item.id === undefined ? null :
+      rpcError(item.id, -32000, "Fork recovery is blocked; transaction submission is disabled until state and archive are reconciled");
   }
   try {
     let result;
@@ -287,7 +300,7 @@ async function handlePublicRpcItem(item) {
               toBlock: "0x" + archiveTo.toString(16)
             }]).result || []
           : [];
-        if (requestedTo === null || requestedTo > archiveEnd) {
+        if (!recoveryBlocked && (requestedTo === null || requestedTo > archiveEnd)) {
           await runLiveRange(Math.max(requestedFrom, archiveEnd + 1), requestedTo);
         }
         archived.result = archivedRange;
@@ -305,8 +318,22 @@ async function handlePublicRpcItem(item) {
         Number(BigInt(a.logIndex)) - Number(BigInt(b.logIndex))
       );
     } else {
-      const archived = blockArchive?.getArchivedRpcResult(item.method, item.params || []);
-      result = archived?.handled ? archived.result : await rpc(item.method, item.params || []);
+      const params = [...(item.params || [])];
+      if (recoveryBlocked && item.method === "eth_blockNumber") {
+        result = blockArchive?.lastArchivedNumber === null || blockArchive?.lastArchivedNumber === undefined
+          ? await rpc(item.method, params)
+          : "0x" + blockArchive.lastArchivedNumber.toString(16);
+      } else {
+        // In recovery mode, latest/pending refer to the durable archive head,
+        // not the one-block-behind Anvil process. Normal mode keeps live RPC semantics.
+        if (recoveryBlocked && item.method === "eth_getBlockByNumber" &&
+            (params[0] === "latest" || params[0] === "pending") &&
+            blockArchive?.lastArchivedNumber !== null && blockArchive?.lastArchivedNumber !== undefined) {
+          params[0] = "0x" + blockArchive.lastArchivedNumber.toString(16);
+        }
+        const archived = blockArchive?.getArchivedRpcResult(item.method, params);
+        result = archived?.handled ? archived.result : await rpc(item.method, params);
+      }
     }
     return item.id === undefined ? null : { jsonrpc: "2.0", id: item.id, result };
   } catch (err) {
@@ -344,7 +371,7 @@ async function tokenBalanceRaw(address) {
   return BigInt(await rpc("eth_call", [{ to: USDT, data }, "latest"]));
 }
 
-app.post("/admin/transfer-usdt", adminLimiter, requireAdmin, async (req, res) => {
+app.post("/admin/transfer-usdt", adminLimiter, requireAdmin, requireRecoveryReady, async (req, res) => {
   let impersonating = false;
   let from = "";
   let to = "";
@@ -614,7 +641,7 @@ app.get("/admin/transfer-status", adminLimiter, requireAdmin, (req, res) => {
   });
 });
 
-app.post("/admin/fund-usdt", adminLimiter, requireAdmin, async (req, res) => {
+app.post("/admin/fund-usdt", adminLimiter, requireAdmin, requireRecoveryReady, async (req, res) => {
   try {
     const { address, amount, gasEth = "5" } = req.body || {};
     if (!isAddress(address)) return res.status(400).json({ error: "Invalid Ethereum address" });
@@ -676,9 +703,9 @@ function amountRawGuard(value) {
   catch (e) { throw new Error(e.message); }
 }
 
-app.post("/admin/snapshot", adminLimiter, requireAdmin, async (_req, res) => {
+app.post("/admin/snapshot", adminLimiter, requireAdmin, requireRecoveryReady, async (_req, res) => {
   try {
-    const state = await rpc("anvil_dumpState");
+    const state = await rpc("anvil_dumpState", [true]);
     const tmp = `${MANUAL_SNAPSHOT_FILE}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify({ state }, null, 2), { mode: 0o600 });
     fs.renameSync(tmp, MANUAL_SNAPSHOT_FILE);
@@ -690,25 +717,62 @@ app.post("/admin/snapshot", adminLimiter, requireAdmin, async (_req, res) => {
 
 let server;
 async function main() {
-  // Load the durable archive before starting Anvil so its original upstream
-  // fork block can be pinned. Otherwise a restart silently forks at the newer
-  // Mainnet head, and locally archived blocks become a conflicting past.
+  // The service must stay reachable for diagnostics even when persisted state
+  // is inconsistent. Do not truncate, rewrite, replay, or reset the archive.
+  // First start Anvil at the archive's original upstream baseline, then expose
+  // the RPC gateway so operators can inspect recovery data without data loss.
   blockArchive = new BlockArchive({ dataDir: DATA_DIR, rpc, pollMs: Number(process.env.BLOCK_ARCHIVE_POLL_MS || 1000) });
   startAnvil(blockArchive.baselineNumber);
   await waitForAnvil();
-  // Restore the exact Anvil RPC snapshot before comparing the active head with
-  // the append-only archive. Migrate the previous manual snapshot if necessary.
-  const restored = await restoreAnvilRpcState({
-    filePath: RPC_STATE_FILE,
-    legacyFilePath: MANUAL_SNAPSHOT_FILE,
-    rpc,
-    archive: blockArchive
-  });
-  if (restored.restored) console.log(`ANVIL_STATE_RESTORED source=${restored.source}`);
-  // Establish the baseline or catch up any blocks mined since the last poll
-  // before exposing RPC to Blockscout or wallets.
-  await blockArchive.pollOnce();
-  blockArchive.start();
+
+  const diagnostics = {
+    chainId: Number.parseInt(await rpc("eth_chainId"), 16),
+    forkBaseline: blockArchive.baselineNumber,
+    archiveTip: blockArchive.lastArchivedNumber,
+    archiveTipHash: blockArchive.lastArchivedHash,
+    stateFileExists: fs.existsSync(STATE_FILE),
+    rpcSnapshotExists: fs.existsSync(RPC_STATE_FILE),
+    manualSnapshotExists: fs.existsSync(MANUAL_SNAPSHOT_FILE)
+  };
+  try {
+    const state = fs.existsSync(MANUAL_SNAPSHOT_FILE)
+      ? JSON.parse(fs.readFileSync(MANUAL_SNAPSHOT_FILE, "utf8"))
+      : null;
+    diagnostics.manualSnapshotBlock = state?.blockNumber || null;
+    diagnostics.manualSnapshotHash = state?.blockHash || null;
+  } catch {
+    diagnostics.manualSnapshotMetadata = "unreadable";
+  }
+
+  try {
+    const restored = await restoreAnvilRpcState({
+      filePath: RPC_STATE_FILE,
+      legacyFilePath: MANUAL_SNAPSHOT_FILE,
+      rpc,
+      archive: blockArchive
+    });
+    diagnostics.restore = "ok";
+    diagnostics.restoreSource = restored.source;
+  } catch (err) {
+    recoveryBlocked = true;
+    recoveryError = String(err.message || err).slice(0, 500);
+    diagnostics.restore = "blocked";
+    diagnostics.restoreError = recoveryError;
+    console.error("ANVIL_RECOVERY_BLOCKED:", recoveryError);
+  }
+
+  const activeHex = await rpc("eth_blockNumber");
+  const activeNumber = Number(BigInt(activeHex));
+  const activeBlock = await rpc("eth_getBlockByNumber", [activeHex, false]);
+  diagnostics.activeBlock = activeNumber;
+  diagnostics.activeBlockHash = activeBlock?.hash || null;
+  console.error("ANVIL_RECOVERY_DIAGNOSTICS:", JSON.stringify(diagnostics));
+
+  // Start the HTTP process regardless of a recoverable archive mismatch.
+  // RPC responses remain backed by the existing archive and/or current Anvil
+  // state. This lets the explorer and health endpoint operate while recovery
+  // is investigated, without claiming the two histories are reconciled.
+  if (!recoveryBlocked) blockArchive.start();
   server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`RPC gateway listening on ${PORT}; Anvil is private on ${ANVIL_HOST}:${ANVIL_PORT}`);
     console.log(`Chain ID ${CHAIN_ID}; state file ${STATE_FILE}`);
@@ -719,24 +783,23 @@ async function shutdown(signal) {
   shuttingDown = true;
   console.log(`Received ${signal}; draining RPC, archiving the final head, and persisting Anvil state...`);
 
-  // Stop accepting new wallet/indexer requests before taking the final snapshot.
   if (server) {
     await new Promise(resolve => server.close(resolve));
     server = null;
   }
-
   if (blockArchive) {
     await blockArchive.stop();
-    try {
-      await blockArchive.pollOnce();
-    } catch (e) {
-      console.error("BLOCK_ARCHIVE_FINAL_FLUSH_FAILED:", e.message);
-      process.exitCode = 1;
+    if (!recoveryBlocked) {
+      try { await blockArchive.pollOnce(); }
+      catch (e) {
+        console.error("BLOCK_ARCHIVE_FINAL_FLUSH_FAILED:", e.message);
+        process.exitCode = 1;
+      }
     }
   }
-
   try {
-    const [state, latestHex] = await Promise.all([rpc("anvil_dumpState"), rpc("eth_blockNumber")]);
+    if (recoveryBlocked) throw new Error("RECOVERY_BLOCKED: refusing to archive or persist an unreconciled Anvil state");
+    const [state, latestHex] = await Promise.all([rpc("anvil_dumpState", [true]), rpc("eth_blockNumber")]);
     const latestBlock = await rpc("eth_getBlockByNumber", [latestHex, false]);
     if (!latestBlock?.hash) throw new Error("Cannot verify Anvil head before state persistence");
     if (blockArchive) {
@@ -746,32 +809,22 @@ async function shutdown(signal) {
         throw new Error("ARCHIVE_HEAD_MISMATCH: refusing to persist a state that does not match the durable archive");
       }
     }
-
-    // anvil_dumpState returns a hex payload for anvil_loadState, not the CLI --state JSON file.
-    // Keep it in a dedicated file; the manual backup remains a migration-compatible wrapper.
     await persistAnvilRpcState(RPC_STATE_FILE, state);
-
     const manualTmp = `${MANUAL_SNAPSHOT_FILE}.tmp`;
     const manualFd = fs.openSync(manualTmp, "w", 0o600);
     try {
       fs.writeFileSync(manualFd, JSON.stringify({
-        state,
-        savedAt: new Date().toISOString(),
-        blockNumber: latestHex,
-        blockHash: latestBlock.hash
+        state, savedAt: new Date().toISOString(),
+        blockNumber: latestHex, blockHash: latestBlock.hash
       }, null, 2) + "\n");
       fs.fsyncSync(manualFd);
-    } finally {
-      fs.closeSync(manualFd);
-    }
+    } finally { fs.closeSync(manualFd); }
     fs.renameSync(manualTmp, MANUAL_SNAPSHOT_FILE);
     console.log(`ANVIL_STATE_PERSISTED block=${Number(BigInt(latestHex))} hash=${latestBlock.hash} file=${RPC_STATE_FILE}`);
   } catch (e) {
     console.error("ANVIL_STATE_PERSIST_FAILED:", e.message);
     process.exitCode = 1;
   }
-
-  // Let Anvil complete its own --state shutdown flush before the parent exits.
   if (anvil && !anvil.killed) {
     await new Promise(resolve => {
       const timeout = setTimeout(() => {
