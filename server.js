@@ -11,6 +11,7 @@ import { processRpcBatch, MAX_RPC_BATCH_ITEMS } from "./rpc-batch.js";
 import { persistAnvilRpcState, restoreAnvilRpcState } from "./anvil-state-persistence.js";
 import { buildAnvilArgs } from "./anvil-start.js";
 import { createRecoveryWriteGuard } from "./recovery-write-guard.js";
+import { auditArchiveForRecovery } from "./archive-recovery-audit.js";
 
 const PORT = Number(process.env.PORT || 3000);
 const ANVIL_HOST = process.env.ANVIL_HOST || "127.0.0.1";
@@ -350,6 +351,26 @@ function requireAdmin(req, res, next) {
   }
   next();
 }
+
+app.get("/admin/recovery-audit", adminLimiter, requireAdmin, (_req, res) => {
+  try {
+    const report = auditArchiveForRecovery({ archive: blockArchive, expectedChainId: CHAIN_ID });
+    return res.json({
+      ...report,
+      recoveryBlocked,
+      recoveryError,
+      activeBlock: null,
+      readOnly: true,
+      stateFilesModified: false
+    });
+  } catch (err) {
+    return res.status(500).json({
+      ok: false,
+      readOnly: true,
+      error: String(err.message || "Recovery audit failed").slice(0, 500)
+    });
+  }
+});
 
 function parseUsdtAmount(value) {
   if (typeof value !== "string" && typeof value !== "number") throw new Error("amount must be a decimal USDT string");
