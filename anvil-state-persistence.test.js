@@ -250,7 +250,7 @@ test("evm_revert removes candidate-only state after a failed snapshot probe", as
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rpc-state-"));
   try {
     const target = path.join(dir, "state.hex");
-    fs.writeFileSync(target, "0xcandidate");
+    fs.writeFileSync(target, "0xcafe");
     const baseline = { existingAccount: "original" };
     let liveState = { ...baseline };
     let savedState = null;
