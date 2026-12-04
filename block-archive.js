@@ -7,11 +7,12 @@ import path from "node:path";
  * database or Anvil's live chain state.
  */
 export class BlockArchive {
-  constructor({ dataDir, rpc, pollMs = 1000 }) {
+  constructor({ dataDir, rpc, pollMs = 1000, onCheckpoint = null }) {
     this.file = path.join(dataDir, "anvil-block-archive.jsonl");
     this.metaFile = path.join(dataDir, "anvil-block-archive.meta.json");
     this.rpc = rpc;
     this.pollMs = pollMs;
+    this.onCheckpoint = typeof onCheckpoint === "function" ? onCheckpoint : null;
     this.recordsByNumber = new Map();
     this.recordsByHash = new Map();
     this.transactions = new Map();
@@ -178,6 +179,7 @@ export class BlockArchive {
       await this.saveBlock(latest);
       this.saveMetadata();
       console.log(`BLOCK_ARCHIVE_BASELINE block=${latest} hash=${baselineBlock.hash} persisted=true`);
+      if (this.onCheckpoint) await this.onCheckpoint({ number: latest, hash: baselineBlock.hash });
       return;
     }
     const cursor = this.lastArchivedNumber ?? this.baselineNumber;
@@ -201,6 +203,9 @@ export class BlockArchive {
       console.log(`BLOCK_ARCHIVED number=${number} hash=${this.recordsByNumber.get(number).block.hash}`);
     }
     this.lastError = null;
+    if (this.onCheckpoint && this.lastArchivedNumber !== null) {
+      await this.onCheckpoint({ number: this.lastArchivedNumber, hash: this.lastArchivedHash });
+    }
   }
 
   start() {
