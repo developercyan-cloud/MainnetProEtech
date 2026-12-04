@@ -354,7 +354,7 @@ function requireAdmin(req, res, next) {
 
 app.get("/admin/recovery-audit", adminLimiter, requireAdmin, async (_req, res) => {
   try {
-    const report = auditArchiveForRecovery({ archive: blockArchive, expectedChainId: CHAIN_ID });
+    const report = auditArchiveForRecovery({ archive: blockArchive, expectedChainId: 1, configuredChainId: CHAIN_ID });
     const activeHex = await rpc("eth_blockNumber");
     const activeBlock = await rpc("eth_getBlockByNumber", [activeHex, false]);
     return res.json({
