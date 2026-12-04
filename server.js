@@ -122,6 +122,33 @@ async function rpc(method, params = []) {
   return data.result;
 }
 
+// Retry transient native-balance RPC failures before returning an error to wallet clients.
+// This is a gateway-side mitigation; it does not replace MetaMask's own balance-fetcher fix.
+async function rpcWithTransientRetry(method, params = [], requestId = null) {
+  const maxAttempts = method === "eth_getBalance" ? 3 : 1;
+  let lastError;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const result = await rpc(method, params);
+      if (attempt > 1) {
+        console.warn("RPC_TRANSIENT_RECOVERED:", JSON.stringify({
+          method, requestId, attempt, blockTag: params?.[1] ?? null
+        }));
+      }
+      return result;
+    } catch (err) {
+      lastError = err;
+      console.warn("RPC_TRANSIENT_FAILURE:", JSON.stringify({
+        method, requestId, attempt, maxAttempts,
+        blockTag: params?.[1] ?? null,
+        error: String(err.message || "RPC request failed").slice(0, 180)
+      }));
+      if (attempt < maxAttempts) await sleep(250 * (2 ** (attempt - 1)));
+    }
+  }
+  throw lastError;
+}
+
 async function waitForAnvil() {
   for (let i = 0; i < 90; i++) {
     try {
@@ -333,7 +360,7 @@ async function handlePublicRpcItem(item) {
           params[0] = "0x" + blockArchive.lastArchivedNumber.toString(16);
         }
         const archived = blockArchive?.getArchivedRpcResult(item.method, params);
-        result = archived?.handled ? archived.result : await rpc(item.method, params);
+        result = archived?.handled ? archived.result : await rpcWithTransientRetry(item.method, params, item.id);
       }
     }
     return item.id === undefined ? null : { jsonrpc: "2.0", id: item.id, result };
