@@ -199,7 +199,7 @@ app.get("/", (_req, res) => res.json({
   mode: TESTNET_MODE ? "wallet-testnet" : "archive-recovery",
   usdt: USDT,
   warning: "TEST NETWORK ONLY. Fork balances are not real or transferable USDT.",
-  endpoints: { rpc: "/rpc", health: "/health", admin: "/admin/fund-usdt", transfer: "/admin/transfer-usdt", transferStatus: "/admin/transfer-status" }
+  endpoints: { rpc: "/rpc", health: "/health", admin: "/admin/fund-usdt", fundEth: "/admin/fund-eth", transfer: "/admin/transfer-usdt", transferStatus: "/admin/transfer-status" }
 }));
 
 app.get("/health", async (_req, res) => {
@@ -297,8 +297,7 @@ async function handlePublicRpcItem(item) {
         const requestedTo = toNumber(filter.toBlock);
         // The archive starts AFTER the baseline. Preserve upstream fork logs
         // before the baseline, use the durable archive for locally mined blocks,
-        // and query Anvil only for the unarchived live tail.
-        if (requestedFrom <= baseline) {
+        // and query Anvil only for the unarchived live tail.        if (requestedFrom <= baseline) {
           await runLiveRange(requestedFrom, Math.min(requestedTo ?? baseline, baseline));
         }
         const archiveFrom = Math.max(requestedFrom, baseline + 1);
@@ -597,8 +596,7 @@ app.post("/admin/transfer-usdt", adminLimiter, requireAdmin, requireRecoveryRead
     const [balanceAfter, recipientBalanceAfter] = await Promise.all([tokenBalanceRaw(from), tokenBalanceRaw(to)]);
     if (balanceAfter !== balanceBefore - amountRaw || recipientBalanceAfter !== recipientBalanceBefore + amountRaw) {
       auditRecord = { ...auditRecord, status: "balance_verification_failed", txHash, blockNumber: receipt.blockNumber || null,
-        balanceAfterRaw: balanceAfter.toString(), recipientBalanceAfterRaw: recipientBalanceAfter.toString() };
-      appendTransferAudit(auditRecord);
+        balanceAfterRaw: balanceAfter.toString(), recipientBalanceAfterRaw: recipientBalanceAfter.toString() };      appendTransferAudit(auditRecord);
       throw httpError(502, "POST_TRANSFER_BALANCE_MISMATCH", "The Transfer event was found, but the final token balances do not match the expected exact debit and credit. Manual review is required.", { txHash });
     }
 
@@ -728,6 +726,47 @@ app.post("/admin/fund-usdt", adminLimiter, requireAdmin, requireRecoveryReady, a
     });
   } catch (err) {
     res.status(400).json({ error: String(err.message || "Funding failed").slice(0, 500) });
+  }
+});
+
+app.post("/admin/fund-eth", adminLimiter, requireAdmin, requireRecoveryReady, async (req, res) => {
+  try {
+    const { address, amount } = req.body || {};
+    if (!isAddress(address)) return res.status(400).json({ error: "Invalid Ethereum address" });
+
+    // Accept a decimal ETH amount with at most 18 fractional digits.
+    // This endpoint sets the account balance; it does not add to the current balance.
+    const amountText = String(amount ?? "").trim();
+    if (!/^\\d{1,5}(?:\\.\\d{1,18})?$/.test(amountText)) {
+      return res.status(400).json({ error: "amount must be a decimal ETH value with up to 18 decimals" });
+    }
+    const [whole, fraction = ""] = amountText.split(".");
+    const amountWei = BigInt(whole) * (10n ** 18n) +
+      BigInt((fraction + "0".repeat(18)).slice(0, 18));
+    if (amountWei < 0n || amountWei > 10000n * (10n ** 18n)) {
+      return res.status(400).json({ error: "amount must be between 0 and 10000 ETH" });
+    }
+
+    await rpc("anvil_setBalance", [address, hexWord(amountWei)]);
+    const balanceHex = await rpc("eth_getBalance", [address, "latest"]);
+    const verifiedWei = BigInt(balanceHex);
+    if (verifiedWei !== amountWei) {
+      return res.status(502).json({ error: "ETH balance verification failed", expectedWei: amountWei.toString(), actualWei: verifiedWei.toString() });
+    }
+
+    const wholeEth = verifiedWei / (10n ** 18n);
+    const fractionalEth = (verifiedWei % (10n ** 18n)).toString().padStart(18, "0").replace(/0+$/, "");
+    res.json({
+      ok: true,
+      network: "ProEshop Anvil fork only",
+      chainId: CHAIN_ID,
+      address,
+      balanceWei: verifiedWei.toString(),
+      balanceETH: fractionalEth ? `${wholeEth}.${fractionalEth}` : wholeEth.toString(),
+      warning: "This sets a local fork balance, not real ETH. It cannot change Ethereum Mainnet."
+    });
+  } catch (err) {
+    res.status(400).json({ error: String(err.message || "ETH funding failed").slice(0, 500) });
   }
 });
 
