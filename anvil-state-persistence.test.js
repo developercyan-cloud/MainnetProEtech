@@ -154,7 +154,7 @@ test("probes an unversioned manual snapshot and accepts it only when its restore
     const parentHash = "0x" + "b".repeat(64);
     fs.writeFileSync(rpcFile, "0x1111");
     fs.writeFileSync(legacyFile, JSON.stringify({ state: "0x2222", savedAt: "legacy" }));
-    let loadedState = null;
+    let loadedState = "baseline";
     const calls = [];
     const archive = {
       lastArchivedNumber: 26546148,
@@ -203,8 +203,8 @@ test("falls back to RPC snapshot when unversioned manual snapshot does not match
     };
     const rpc = async (method, params) => {
       calls.push([method, params]);
-      if (method === "evm_snapshot") return "0x1";
-      if (method === "evm_revert") return true;
+      if (method === "evm_snapshot") { loadedState = loadedState; return "0x1"; }
+      if (method === "evm_revert") { loadedState = "baseline"; return true; }
       if (method === "anvil_loadState") { loadedState = params[0]; return true; }
       if (method === "eth_blockNumber") return "0x1950fe3";
       if (method === "eth_getBlockByNumber") return { hash: parentHash };
@@ -214,7 +214,7 @@ test("falls back to RPC snapshot when unversioned manual snapshot does not match
       () => restoreAnvilRpcState({ filePath: rpcFile, legacyFilePath: legacyFile, rpc, archive }),
       /ANVIL_RECOVERY_NO_VERIFIED_SNAPSHOT.*active_is_archived_parent/
     );
-    assert.equal(loadedState, "0x1111");
+    assert.equal(loadedState, "baseline");
     assert.ok(calls.some(([method, params]) => method === "evm_revert" && params[0] === "0x1"));
     assert.equal(calls.some(([method, params]) => method === "anvil_loadState" && params[0] === "0xfeed"), false);
   } finally {
@@ -240,6 +240,44 @@ test("does not load candidate snapshots when the pre-probe safety snapshot canno
       /ANVIL_RECOVERY_BASELINE_CAPTURE_FAILED/
     );
     assert.equal(calls.some(([method]) => method === "anvil_loadState"), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("evm_revert removes candidate-only state after a failed snapshot probe", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rpc-state-"));
+  try {
+    const target = path.join(dir, "state.hex");
+    fs.writeFileSync(target, "0xcandidate");
+    const baseline = { existingAccount: "original" };
+    let liveState = { ...baseline };
+    let savedState = null;
+    const archive = { lastArchivedNumber: 1, lastArchivedHash: "0x" + "a".repeat(64) };
+    const rpc = async (method, params) => {
+      if (method === "evm_snapshot") {
+        savedState = { ...liveState };
+        return "0x2";
+      }
+      if (method === "anvil_loadState") {
+        liveState.candidateOnlyAccount = "introduced-by-candidate";
+        return true;
+      }
+      if (method === "eth_blockNumber") return "0x1";
+      if (method === "eth_getBlockByNumber") return { hash: "0x" + "b".repeat(64) };
+      if (method === "evm_revert") {
+        liveState = { ...savedState };
+        return true;
+      }
+      throw new Error("Unexpected RPC method " + method);
+    };
+    await assert.rejects(
+      () => restoreAnvilRpcState({ filePath: target, rpc, archive }),
+      /ANVIL_RECOVERY_NO_VERIFIED_SNAPSHOT/
+    );
+    assert.deepEqual(liveState, baseline);
+    assert.equal(Object.hasOwn(liveState, "candidateOnlyAccount"), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
