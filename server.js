@@ -12,6 +12,7 @@ import { persistAnvilRpcState, restoreAnvilRpcState } from "./anvil-state-persis
 import { buildAnvilArgs } from "./anvil-start.js";
 import { createRecoveryWriteGuard } from "./recovery-write-guard.js";
 import { auditArchiveForRecovery } from "./archive-recovery-audit.js";
+import { withRpcReadRetry } from "./rpc-read-retry.js";
 
 const PORT = Number(process.env.PORT || 3000);
 const ANVIL_HOST = process.env.ANVIL_HOST || "127.0.0.1";
@@ -342,7 +343,20 @@ async function handlePublicRpcItem(item) {
           params[0] = "0x" + blockArchive.lastArchivedNumber.toString(16);
         }
         const archived = blockArchive?.getArchivedRpcResult(item.method, params);
-        result = archived?.handled ? archived.result : await rpc(item.method, params);
+        result = archived?.handled ? archived.result : await withRpcReadRetry(
+          item.method,
+          () => rpc(item.method, params),
+          {
+            attempts: 3,
+            delayMs: 200,
+            onRetry: ({ attempt, error }) => console.warn("RPC_NATIVE_BALANCE_RETRY:", {
+              method: item.method,
+              attempt,
+              address: item.method === "eth_getBalance" ? params[0] : undefined,
+              error: String(error?.message || error).slice(0, 200)
+            })
+          }
+        );
       }
     }
     return item.id === undefined ? null : { jsonrpc: "2.0", id: item.id, result };
