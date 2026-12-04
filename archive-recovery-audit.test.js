@@ -32,7 +32,8 @@ test("audits contiguous archive, signed transaction fields and matching receipts
   assert.equal(result.ok, true);
   assert.equal(result.blocksChecked, 2);
   assert.equal(result.transactionsChecked, 1);
-  assert.equal(result.transactionReplayCandidate, true);
+  assert.equal(result.archiveStructurallyConsistent, true);
+  assert.equal(result.transactionReplayCandidate, false);
   assert.equal(result.safeToReplaceEvmState, false);
   assert.equal(result.stateMutationCoverage, "not_recorded");
 });
@@ -62,4 +63,13 @@ test("rejects nonce gaps for a sender", () => {
   const result = auditArchiveForRecovery({ archive });
   assert.ok(result.issues.some(issue => issue.startsWith("SENDER_NONCE_GAP:")));
   assert.equal(result.transactionReplayCandidate, false);
+});
+
+test("rejects a configured chain ID other than Ethereum Mainnet fork chain ID 1", () => {
+  const baseline = blockRecord(10, hash(9));
+  const archive = { baselineNumber: 10, lastArchivedNumber: 10, recordsByNumber: new Map([[10, baseline]]) };
+  const result = auditArchiveForRecovery({ archive, expectedChainId: 1, configuredChainId: 31337 });
+  assert.equal(result.archiveStructurallyConsistent, false);
+  assert.ok(result.issues.includes("CONFIGURED_CHAIN_ID_MISMATCH:31337"));
+  assert.equal(result.safeToReplaceEvmState, false);
 });
