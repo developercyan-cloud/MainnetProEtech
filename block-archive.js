@@ -13,6 +13,7 @@ export class BlockArchive {
     this.rpc = rpc;
     this.pollMs = pollMs;
     this.onCheckpoint = typeof onCheckpoint === "function" ? onCheckpoint : null;
+    this.checkpointPending = false;
     this.recordsByNumber = new Map();
     this.recordsByHash = new Map();
     this.transactions = new Map();
@@ -179,7 +180,11 @@ export class BlockArchive {
       await this.saveBlock(latest);
       this.saveMetadata();
       console.log(`BLOCK_ARCHIVE_BASELINE block=${latest} hash=${baselineBlock.hash} persisted=true`);
-      if (this.onCheckpoint) await this.onCheckpoint({ number: latest, hash: baselineBlock.hash });
+      if (this.onCheckpoint) {
+        this.checkpointPending = true;
+        await this.onCheckpoint({ number: latest, hash: baselineBlock.hash });
+        this.checkpointPending = false;
+      }
       return;
     }
     const cursor = this.lastArchivedNumber ?? this.baselineNumber;
@@ -197,14 +202,17 @@ export class BlockArchive {
     if (latest < cursor) {
       throw new Error(`ACTIVE_CHAIN_BEHIND_ARCHIVE active=${latest} archived=${cursor}; refusing to overwrite archived history`);
     }
-    if (latest <= cursor) return;
-    for (let number = cursor + 1; number <= latest; number++) {
-      await this.saveBlock(number);
-      console.log(`BLOCK_ARCHIVED number=${number} hash=${this.recordsByNumber.get(number).block.hash}`);
+    if (latest > cursor) {
+      for (let number = cursor + 1; number <= latest; number++) {
+        await this.saveBlock(number);
+        console.log(`BLOCK_ARCHIVED number=${number} hash=${this.recordsByNumber.get(number).block.hash}`);
+      }
+      this.checkpointPending = Boolean(this.onCheckpoint);
     }
     this.lastError = null;
-    if (this.onCheckpoint && this.lastArchivedNumber !== null) {
+    if (this.onCheckpoint && this.checkpointPending && this.lastArchivedNumber !== null) {
       await this.onCheckpoint({ number: this.lastArchivedNumber, hash: this.lastArchivedHash });
+      this.checkpointPending = false;
     }
   }
 
