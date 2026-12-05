@@ -1,7 +1,7 @@
 import express from "express";
 import helmet from "helmet";
 import { rateLimit } from "express-rate-limit";
-import { AbiCoder, keccak256, isAddress, toBeHex, zeroPadValue } from "ethers";
+import { AbiCoder, Transaction, keccak256, isAddress, toBeHex, zeroPadValue } from "ethers";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -118,7 +118,12 @@ async function rpc(method, params = []) {
   });
   if (!res.ok) throw new Error(`Anvil RPC HTTP ${res.status}`);
   const data = await res.json();
-  if (data.error) throw new Error(data.error.message || `RPC error ${data.error.code}`);
+  if (data.error) {
+    const error = new Error(data.error.message || `RPC error ${data.error.code}`);
+    error.rpcCode = data.error.code;
+    if (Object.prototype.hasOwnProperty.call(data.error, "data")) error.rpcData = data.error.data;
+    throw error;
+  }
   return data.result;
 }
 
@@ -253,8 +258,53 @@ async function handlePublicRpcItem(item) {
     return item.id === undefined ? null :
       rpcError(item.id, -32000, "Fork recovery is blocked; transaction submission is disabled until state and archive are reconciled");
   }
+  const isRawTransaction = item.method === "eth_sendRawTransaction";
+  let rawTransactionDiagnostic = null;
   try {
     let result;
+    if (isRawTransaction) {
+      rawTransactionDiagnostic = {
+        candidateHash: null,
+        txType: null,
+        chainId: null,
+        nonce: null,
+        gasLimit: null,
+        gasPrice: null,
+        maxFeePerGas: null,
+        maxPriorityFeePerGas: null,
+        from: null,
+        to: null,
+        inputSelector: null,
+        inputBytes: null
+      };
+      const raw = item.params?.[0];
+      if (typeof raw === "string" && /^0x(?:[0-9a-fA-F]{2})+$/.test(raw)) {
+        try {
+          rawTransactionDiagnostic.candidateHash = keccak256(raw);
+          const parsed = Transaction.from(raw);
+          rawTransactionDiagnostic.txType = parsed.type;
+          rawTransactionDiagnostic.chainId = parsed.chainId?.toString() || null;
+          rawTransactionDiagnostic.nonce = parsed.nonce;
+          rawTransactionDiagnostic.gasLimit = parsed.gasLimit?.toString() || null;
+          rawTransactionDiagnostic.gasPrice = parsed.gasPrice?.toString() || null;
+          rawTransactionDiagnostic.maxFeePerGas = parsed.maxFeePerGas?.toString() || null;
+          rawTransactionDiagnostic.maxPriorityFeePerGas = parsed.maxPriorityFeePerGas?.toString() || null;
+          rawTransactionDiagnostic.from = parsed.from || null;
+          rawTransactionDiagnostic.to = parsed.to || null;
+          rawTransactionDiagnostic.inputSelector = parsed.data && parsed.data.length >= 10 ? parsed.data.slice(0, 10) : null;
+          rawTransactionDiagnostic.inputBytes = parsed.data ? Math.max(0, (parsed.data.length - 2) / 2) : 0;
+        } catch (diagnosticError) {
+          rawTransactionDiagnostic.parseError = String(diagnosticError?.message || diagnosticError).slice(0, 200);
+        }
+      } else {
+        rawTransactionDiagnostic.validationError = "raw transaction must be even-length 0x-prefixed hex";
+      }
+      console.info("RPC_TX_SUBMISSION_RECEIVED:", JSON.stringify({
+        requestId: item.id ?? null,
+        ...rawTransactionDiagnostic,
+        timestamp: new Date().toISOString()
+      }));
+    }
     if (item.method === "eth_getLogs" && blockArchive) {
       const filter = { ...(item.params?.[0] || {}) };
       const archived = blockArchive.getArchivedRpcResult(item.method, [filter]);
@@ -336,9 +386,36 @@ async function handlePublicRpcItem(item) {
         result = archived?.handled ? archived.result : await rpc(item.method, params);
       }
     }
+    if (isRawTransaction) {
+      const validReturnedHash = typeof result === "string" && /^0x[0-9a-f]{64}$/i.test(result);
+      console.info("RPC_TX_SUBMISSION_RESULT:", JSON.stringify({
+        requestId: item.id ?? null,
+        candidateHash: rawTransactionDiagnostic?.candidateHash || null,
+        returnedHash: validReturnedHash ? result : null,
+        validReturnedHash,
+        hashMatchesSignedPayload: validReturnedHash && rawTransactionDiagnostic?.candidateHash
+          ? result.toLowerCase() === rawTransactionDiagnostic.candidateHash.toLowerCase()
+          : null,
+        timestamp: new Date().toISOString()
+      }));
+    }
     return item.id === undefined ? null : { jsonrpc: "2.0", id: item.id, result };
   } catch (err) {
-    return item.id === undefined ? null : rpcError(item.id, -32000, String(err.message || "RPC request failed").slice(0, 300));
+    if (isRawTransaction) {
+      console.error("RPC_TX_SUBMISSION_REJECTED:", JSON.stringify({
+        requestId: item.id ?? null,
+        candidateHash: rawTransactionDiagnostic?.candidateHash || null,
+        upstreamErrorCode: Number.isInteger(err.rpcCode) ? err.rpcCode : null,
+        upstreamErrorData: err.rpcData ?? null,
+        message: String(err.message || "RPC request failed").slice(0, 500),
+        timestamp: new Date().toISOString()
+      }));
+    }
+    if (item.id === undefined) return null;
+    const code = Number.isInteger(err.rpcCode) ? err.rpcCode : -32000;
+    const response = rpcError(item.id, code, String(err.message || "RPC request failed").slice(0, 300));
+    if (err.rpcData !== undefined) response.error.data = err.rpcData;
+    return response;
   }
 }
 
@@ -739,6 +816,49 @@ app.post("/admin/snapshot", adminLimiter, requireAdmin, requireRecoveryReady, as
   }
 });
 
+/**
+ * Re-anchor Anvil's time manager only after the existing persisted state has
+ * been restored successfully. This affects timestamps of future mined blocks;
+ * it does not rewrite the current canonical head or persisted snapshots.
+ */
+async function synchronizeAnvilClock() {
+  const chainId = Number.parseInt(await rpc("eth_chainId"), 16);
+  if (chainId !== 1) throw new Error(`ANVIL_CLOCK_CHAIN_ID_MISMATCH: expected 1, got ${chainId}`);
+
+  const beforeHex = await rpc("eth_blockNumber");
+  const before = await rpc("eth_getBlockByNumber", [beforeHex, false]);
+  if (!before?.hash || !before?.timestamp) {
+    throw new Error("ANVIL_CLOCK_HEAD_UNVERIFIABLE: refusing to adjust time without a canonical head");
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  const headTimestamp = Number(BigInt(before.timestamp));
+  const driftSeconds = now - headTimestamp;
+  const configuredThreshold = Number(process.env.ANVIL_CLOCK_DRIFT_THRESHOLD_SECONDS || 60);
+  const threshold = Number.isFinite(configuredThreshold) ? Math.max(60, configuredThreshold) : 60;
+
+  if (driftSeconds <= threshold) {
+    console.log("ANVIL_CLOCK_SYNC_SKIPPED:", JSON.stringify({
+      reason: driftSeconds < -threshold ? "node_clock_ahead_no_backward_adjustment" : "within_threshold",
+      systemTimestamp: now, headTimestamp, driftSeconds
+    }));
+    return { adjusted: false, driftSeconds };
+  }
+
+  const result = await rpc("anvil_setTime", [now]);
+  const afterHex = await rpc("eth_blockNumber");
+  const after = await rpc("eth_getBlockByNumber", [afterHex, false]);
+  if (afterHex !== beforeHex || String(after?.hash || "").toLowerCase() !== before.hash.toLowerCase()) {
+    throw new Error("ANVIL_CLOCK_SYNC_CHANGED_CANONICAL_HEAD: existing head changed; writes must remain blocked");
+  }
+
+  console.log("ANVIL_CLOCK_SYNC_APPLIED:", JSON.stringify({
+    systemTimestamp: now, previousHeadTimestamp: headTimestamp,
+    driftSeconds, anvilSetTimeResult: result, canonicalHeadUnchanged: true
+  }));
+  return { adjusted: true, driftSeconds };
+}
+
 let server;
 async function main() {
   // The service must stay reachable for diagnostics even when persisted state
@@ -777,6 +897,8 @@ async function main() {
     });
     diagnostics.restore = "ok";
     diagnostics.restoreSource = restored.source;
+    await synchronizeAnvilClock();
+    diagnostics.clockSync = "ok";
   } catch (err) {
     recoveryBlocked = true;
     recoveryError = String(err.message || err).slice(0, 500);
