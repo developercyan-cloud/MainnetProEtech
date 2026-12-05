@@ -203,3 +203,45 @@ test("falls back to RPC snapshot when unversioned manual snapshot does not match
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+test("does not accept anvil_loadState false as a restored snapshot", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rpc-state-"));
+  try {
+    const target = path.join(dir, "state.hex");
+    fs.writeFileSync(target, "0x1234");
+    const rpc = async method => {
+      if (method === "anvil_loadState") return false;
+      throw new Error("Unexpected RPC method " + method);
+    };
+    await assert.rejects(
+      () => restoreAnvilRpcState({ filePath: target, rpc, archive: null }),
+      /ANVIL_LOAD_STATE_NOT_CONFIRMED/
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("preserves Anvil JSON-RPC error code and data in snapshot recovery diagnostics", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rpc-state-"));
+  try {
+    const target = path.join(dir, "state.hex");
+    fs.writeFileSync(target, "0x1234");
+    const rpc = async method => {
+      if (method === "anvil_loadState") {
+        const error = new Error("Invalid request");
+        error.rpcCode = -32600;
+        error.rpcData = { reason: "incompatible snapshot" };
+        throw error;
+      }
+      throw new Error("Unexpected RPC method " + method);
+    };
+    await assert.rejects(
+      () => restoreAnvilRpcState({ filePath: target, rpc, archive: null }),
+      /Invalid request.*rpcCode=-32600.*rpcData=.*incompatible snapshot/
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
