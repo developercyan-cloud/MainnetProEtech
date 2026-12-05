@@ -832,8 +832,9 @@ async function main() {
     diagnostics.restoreSource = restored.source;
     // Only adjust the future block clock after the restored state has passed
     // the archive hash verification performed by restoreAnvilRpcState().
-    await synchronizeAnvilClock();
-    diagnostics.clockSync = "ok";
+    // Clock synchronization is temporarily disabled to isolate the transaction
+    // submission regression. Verified snapshot recovery remains enabled.
+    diagnostics.clockSync = "disabled_for_transaction_regression_isolation";
   } catch (err) {
     recoveryBlocked = true;
     recoveryError = String(err.message || err).slice(0, 500);
