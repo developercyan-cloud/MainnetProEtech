@@ -1,7 +1,7 @@
 import express from "express";
 import helmet from "helmet";
 import { rateLimit } from "express-rate-limit";
-import { AbiCoder, keccak256, isAddress, toBeHex, zeroPadValue } from "ethers";
+import { AbiCoder, Transaction, keccak256, isAddress, toBeHex, zeroPadValue } from "ethers";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -267,7 +267,26 @@ async function handlePublicRpcItem(item) {
     }
     if (item.method === "eth_sendRawTransaction" && typeof item.params?.[0] === "string") {
       const submittedHash = keccak256(item.params[0]);
-      console.info("RPC_TX_SUBMISSION_BEGIN:", JSON.stringify({ hash: submittedHash, recoveryBlocked }));
+      let feeDiagnostic = {};
+      try {
+        const parsedTx = Transaction.from(item.params[0]);
+        const latestBlock = await rpc("eth_getBlockByNumber", ["latest", false]);
+        feeDiagnostic = {
+          txType: parsedTx.type,
+          txMaxFeePerGas: parsedTx.maxFeePerGas?.toString() || null,
+          txMaxPriorityFeePerGas: parsedTx.maxPriorityFeePerGas?.toString() || null,
+          txGasPrice: parsedTx.gasPrice?.toString() || null,
+          latestBlockNumber: latestBlock?.number || null,
+          latestBlockBaseFeePerGas: latestBlock?.baseFeePerGas || null
+        };
+      } catch (diagnosticError) {
+        feeDiagnostic = { feeDiagnosticError: String(diagnosticError?.message || diagnosticError).slice(0, 200) };
+      }
+      console.info("RPC_TX_SUBMISSION_BEGIN:", JSON.stringify({
+        hash: submittedHash,
+        recoveryBlocked,
+        ...feeDiagnostic
+      }));
     }
     if (item.method === "eth_getLogs" && blockArchive) {
       const filter = { ...(item.params?.[0] || {}) };
