@@ -5,13 +5,21 @@ import os from "node:os";
 import path from "node:path";
 import { persistAnvilRpcState, restoreAnvilRpcState } from "./anvil-state-persistence.js";
 
-test("persists the exact hex string returned by anvil_dumpState", async () => {
+test("persists a versioned snapshot envelope with exact block metadata", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rpc-state-"));
   try {
     const target = path.join(dir, "anvil-rpc-state.hex");
     const state = "0x1234abcd";
-    await persistAnvilRpcState(target, state);
-    assert.equal(fs.readFileSync(target, "utf8").trim(), state);
+    await persistAnvilRpcState(target, state, {
+      blockNumber: 16, blockHash: "0x" + "a".repeat(64), chainId: 1, forkBaseline: 10
+    });
+    const envelope = JSON.parse(fs.readFileSync(target, "utf8"));
+    assert.equal(envelope.version, 2);
+    assert.equal(envelope.state, state);
+    assert.equal(envelope.blockNumber, "0x10");
+    assert.equal(envelope.blockHash, "0x" + "a".repeat(64));
+    assert.equal(envelope.chainId, 1);
+    assert.equal(envelope.forkBaseline, 10);
     assert.equal(fs.existsSync(target + ".tmp"), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -199,6 +207,55 @@ test("falls back to RPC snapshot when unversioned manual snapshot does not match
       /ANVIL_RECOVERY_NO_VERIFIED_SNAPSHOT.*active_is_archived_parent/
     );
     assert.equal(loadedState, "0x1111");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("rejects a checkpoint from a different fork baseline before loading it", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rpc-state-"));
+  try {
+    const target = path.join(dir, "state.hex");
+    await persistAnvilRpcState(target, "0x1234", {
+      blockNumber: 99, blockHash: "0x" + "a".repeat(64), chainId: 1, forkBaseline: 10
+    });
+    let loads = 0;
+    const rpc = async method => {
+      if (method === "anvil_loadState") { loads++; return true; }
+      throw new Error("Snapshot should have been rejected before RPC");
+    };
+    const archive = { baselineNumber: 11, lastArchivedNumber: 99, lastArchivedHash: "0x" + "a".repeat(64) };
+    await assert.rejects(
+      restoreAnvilRpcState({ filePath: target, rpc, archive }),
+      /ANVIL_SNAPSHOT_BASELINE_MISMATCH/
+    );
+    assert.equal(loads, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("restores a versioned checkpoint only when block hash and chain ID match", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rpc-state-"));
+  try {
+    const target = path.join(dir, "state.hex");
+    const hash = "0x" + "a".repeat(64);
+    await persistAnvilRpcState(target, "0x1234", {
+      blockNumber: 99, blockHash: hash, chainId: 1, forkBaseline: 10
+    });
+    const archive = { baselineNumber: 10, lastArchivedNumber: 99, lastArchivedHash: hash };
+    const rpc = async method => {
+      if (method === "anvil_loadState") return true;
+      if (method === "eth_blockNumber") return "0x63";
+      if (method === "eth_getBlockByNumber") return { hash };
+      if (method === "eth_chainId") return "0x1";
+      throw new Error("Unexpected RPC method " + method);
+    };
+    const result = await restoreAnvilRpcState({ filePath: target, rpc, archive });
+    assert.equal(result.restored, true);
+    assert.equal(result.activeNumber, 99);
+    assert.equal(result.activeHash, hash);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

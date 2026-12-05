@@ -20,6 +20,7 @@ COPY anvil-start.js ./anvil-start.js
 COPY rpc-batch.js ./rpc-batch.js
 COPY recovery-write-guard.js ./recovery-write-guard.js
 COPY archive-recovery-audit.js ./archive-recovery-audit.js
+COPY durable-mutation-queue.js ./durable-mutation-queue.js
 COPY README.md ./README.md
 
 ENV NODE_ENV=production

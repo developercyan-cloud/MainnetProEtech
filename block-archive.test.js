@@ -217,3 +217,80 @@ test("treats latest and pending tags correctly in archived log queries", async (
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("keeps checkpoint pending after failure and retries the exact archived head", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-archive-checkpoint-"));
+  try {
+    const f = fixtureRpc();
+    let failNext = false;
+    const checkpoints = [];
+    const archive = new BlockArchive({
+      dataDir: dir,
+      rpc: f.rpc,
+      onCheckpoint: async ({ number, hash }) => {
+        checkpoints.push({ number, hash });
+        if (failNext) {
+          failNext = false;
+          throw new Error("simulated snapshot write failure");
+        }
+      }
+    });
+    await archive.pollOnce();
+    assert.equal(archive.getStatus().lastCheckpointNumber, 16);
+    f.setLatest(17);
+    failNext = true;
+    await assert.rejects(() => archive.pollOnce(), /simulated snapshot write failure/);
+    assert.equal(archive.getStatus().checkpointPending, true);
+    assert.equal(archive.getStatus().lastCheckpointNumber, 16);
+    await archive.pollOnce();
+    const status = archive.getStatus();
+    assert.equal(status.checkpointPending, false);
+    assert.equal(status.lastCheckpointNumber, 17);
+    assert.equal(status.lastCheckpointHash, f.block.hash);
+    assert.deepEqual(checkpoints.map(item => item.number), [16, 17, 17]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("explicitly checkpoints state-only mutations at the exact archived head", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-archive-explicit-checkpoint-"));
+  try {
+    const f = fixtureRpc();
+    const seen = [];
+    const archive = new BlockArchive({
+      dataDir: dir,
+      rpc: f.rpc,
+      onCheckpoint: async ({ number, hash }) => { seen.push({ number, hash }); }
+    });
+    await archive.pollOnce();
+    const result = await archive.checkpointCurrentHead();
+    assert.deepEqual(result, { number: 16, hash: hash(16) });
+    assert.equal(archive.getStatus().lastCheckpointNumber, 16);
+    assert.equal(archive.getStatus().checkpointPending, false);
+    assert.equal(seen.length, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("registers an exact restored archive head as the verified checkpoint", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-archive-restored-checkpoint-"));
+  try {
+    const f = fixtureRpc();
+    const archive = new BlockArchive({ dataDir: dir, rpc: f.rpc });
+    await archive.pollOnce();
+    archive.markCheckpointVerified({ number: 16, hash: hash(16) });
+    const status = archive.getStatus();
+    assert.equal(status.lastCheckpointNumber, 16);
+    assert.equal(status.lastCheckpointHash, hash(16));
+    assert.equal(status.checkpointPending, false);
+    assert.throws(
+      () => archive.markCheckpointVerified({ number: 15, hash: hash(15) }),
+      /CHECKPOINT_VERIFICATION_ARCHIVE_MISMATCH/
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

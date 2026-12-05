@@ -12,6 +12,7 @@ import { persistAnvilRpcState, restoreAnvilRpcState } from "./anvil-state-persis
 import { buildAnvilArgs } from "./anvil-start.js";
 import { createRecoveryWriteGuard } from "./recovery-write-guard.js";
 import { auditArchiveForRecovery } from "./archive-recovery-audit.js";
+import { createDurableMutationQueue } from "./durable-mutation-queue.js";
 
 const PORT = Number(process.env.PORT || 3000);
 const ANVIL_HOST = process.env.ANVIL_HOST || "127.0.0.1";
@@ -84,6 +85,7 @@ let recoveryBlocked = false;
 let recoveryError = null;
 let shuttingDown = false;
 let transferInProgress = false;
+const durableMutationQueue = createDurableMutationQueue();
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const requireRecoveryReady = createRecoveryWriteGuard(() => ({ blocked: recoveryBlocked, error: recoveryError }));
 
@@ -243,6 +245,35 @@ app.post("/rpc", publicLimiter, async (req, res) => {
   res.json(result);
 });
 
+async function submitRawTransactionDurably(rawTransaction) {
+  return durableMutationQueue.run(async () => {
+  const submitAndCheckpoint = async () => {
+    const txHash = await rpc("eth_sendRawTransaction", [rawTransaction]);
+    // Anvil auto-mines before returning the transaction hash. Do not acknowledge
+    // success to the wallet until the block, receipts and matching EVM checkpoint
+    // have all been durably written.
+    await blockArchive.pollOnce();
+    const latestHex = await rpc("eth_blockNumber");
+    const latestNumber = Number(BigInt(latestHex));
+    const latestBlock = await rpc("eth_getBlockByNumber", [latestHex, false]);
+    const archiveStatus = blockArchive.getStatus();
+    if (!latestBlock?.hash ||
+        archiveStatus.lastArchivedNumber !== latestNumber ||
+        archiveStatus.lastArchivedHash?.toLowerCase() !== latestBlock.hash.toLowerCase() ||
+        archiveStatus.lastCheckpointNumber !== latestNumber ||
+        archiveStatus.lastCheckpointHash?.toLowerCase() !== latestBlock.hash.toLowerCase() ||
+        archiveStatus.checkpointPending) {
+      throw new Error("TX_SUBMISSION_NOT_DURABLE: transaction may be mined but its matching archive/checkpoint is not yet confirmed; txHash=" + String(txHash));
+    }
+    return txHash;
+  };
+
+  // Serialize submissions so each acknowledged transaction is checkpointed
+  // before another transaction is allowed to advance Anvil.
+  return submitAndCheckpoint();
+  });
+}
+
 async function handlePublicRpcItem(item) {
   if (!validRpcPayload(item)) return rpcError(item?.id, -32600, "Invalid JSON-RPC request");
   if (!PUBLIC_METHODS.has(item.method)) {
@@ -255,6 +286,14 @@ async function handlePublicRpcItem(item) {
   }
   try {
     let result;
+    const feeQuoteMethod = ["eth_gasPrice", "eth_maxPriorityFeePerGas", "eth_feeHistory"].includes(item.method);
+    if (feeQuoteMethod) {
+      console.info("RPC_FEE_QUOTE_REQUEST:", JSON.stringify({
+        method: item.method,
+        params: item.method === "eth_feeHistory" ? item.params : undefined,
+        timestamp: new Date().toISOString()
+      }));
+    }
     if (item.method === "eth_getLogs" && blockArchive) {
       const filter = { ...(item.params?.[0] || {}) };
       const archived = blockArchive.getArchivedRpcResult(item.method, [filter]);
@@ -332,9 +371,25 @@ async function handlePublicRpcItem(item) {
             blockArchive?.lastArchivedNumber !== null && blockArchive?.lastArchivedNumber !== undefined) {
           params[0] = "0x" + blockArchive.lastArchivedNumber.toString(16);
         }
-        const archived = blockArchive?.getArchivedRpcResult(item.method, params);
-        result = archived?.handled ? archived.result : await rpc(item.method, params);
+        if (item.method === "eth_sendRawTransaction") {
+          result = await submitRawTransactionDurably(params[0]);
+        } else {
+          const archived = blockArchive?.getArchivedRpcResult(item.method, params);
+          result = archived?.handled ? archived.result : await rpc(item.method, params);
+        }
       }
+    }
+    if (feeQuoteMethod) {
+      console.info("RPC_FEE_QUOTE_RESULT:", JSON.stringify({
+        method: item.method,
+        result: item.method === "eth_feeHistory" ? {
+          oldestBlock: result?.oldestBlock,
+          baseFeePerGas: result?.baseFeePerGas,
+          gasUsedRatio: result?.gasUsedRatio,
+          reward: result?.reward
+        } : result,
+        timestamp: new Date().toISOString()
+      }));
     }
     return item.id === undefined ? null : { jsonrpc: "2.0", id: item.id, result };
   } catch (err) {
@@ -351,6 +406,227 @@ function requireAdmin(req, res, next) {
   }
   next();
 }
+
+function inspectSnapshotFile(filePath, format) {
+  const result = { file: path.basename(filePath), exists: fs.existsSync(filePath) };
+  if (!result.exists) return result;
+  try {
+    const stat = fs.statSync(filePath);
+    const raw = fs.readFileSync(filePath, "utf8");
+    result.sizeBytes = stat.size;
+    result.modifiedAt = stat.mtime.toISOString();
+    result.sha256 = createHash("sha256").update(raw).digest("hex");
+    if (format === "rpc-envelope") {
+      // Support both the legacy raw-hex dump and the newer versioned JSON envelope.
+      // The RPC recovery reader accepts both formats; diagnostics must report them consistently.
+      if (/^0x[0-9a-f]+$/i.test(raw.trim())) {
+        const state = raw.trim();
+        result.formatValid = true;
+        result.stateBytes = Math.floor((state.length - 2) / 2);
+        result.metadataAvailable = false;
+        result.format = "legacy-raw-hex";
+      } else {
+      const parsed = JSON.parse(raw);
+      const state = parsed?.state;
+      result.formatValid = typeof state === "string" && /^0x[0-9a-f]+$/i.test(state);
+      result.stateBytes = result.formatValid ? Math.floor((state.length - 2) / 2) : null;
+      result.savedAt = typeof parsed?.savedAt === "string" ? parsed.savedAt : null;
+      result.version = Number.isSafeInteger(parsed?.version) ? parsed.version : null;
+      result.blockNumber = typeof parsed?.blockNumber === "string" && /^0x[0-9a-f]+$/i.test(parsed.blockNumber)
+        ? Number(BigInt(parsed.blockNumber))
+        : Number.isSafeInteger(parsed?.blockNumber) ? parsed.blockNumber : null;
+      result.blockHash = typeof parsed?.blockHash === "string" && /^0x[0-9a-f]{64}$/i.test(parsed.blockHash)
+        ? parsed.blockHash.toLowerCase() : null;
+      result.chainId = Number.isSafeInteger(parsed?.chainId) ? parsed.chainId : null;
+      result.forkBaseline = Number.isSafeInteger(parsed?.forkBaseline) ? parsed.forkBaseline : null;
+      result.metadataAvailable = result.blockNumber !== null && result.blockHash !== null &&
+        result.chainId !== null && result.forkBaseline !== null;
+      result.format = "versioned-json-envelope";
+      }
+    } else if (format === "legacy-json") {
+      const parsed = JSON.parse(raw);
+      const state = parsed?.state;
+      result.formatValid = typeof state === "string" && /^0x[0-9a-f]+$/i.test(state);
+      result.stateBytes = result.formatValid ? Math.floor((state.length - 2) / 2) : null;
+      result.savedAt = typeof parsed?.savedAt === "string" ? parsed.savedAt : null;
+      result.blockNumber = typeof parsed?.blockNumber === "string" && /^0x[0-9a-f]+$/i.test(parsed.blockNumber)
+        ? Number(BigInt(parsed.blockNumber)) : null;
+      result.blockHash = typeof parsed?.blockHash === "string" && /^0x[0-9a-f]{64}$/i.test(parsed.blockHash)
+        ? parsed.blockHash.toLowerCase() : null;
+      result.metadataAvailable = result.blockNumber !== null && result.blockHash !== null;
+    } else {
+      result.formatValid = null;
+      result.metadataAvailable = false;
+      result.note = "Opaque Anvil state file; contents intentionally not parsed or returned";
+    }
+  } catch (err) {
+    result.formatValid = false;
+    result.readError = String(err.message || "Unreadable snapshot").slice(0, 200);
+  }
+  return result;
+}
+
+app.get("/admin/snapshot-audit", adminLimiter, requireAdmin, async (_req, res) => {
+  try {
+    const activeHex = await rpc("eth_blockNumber");
+    const activeBlock = await rpc("eth_getBlockByNumber", [activeHex, false]);
+    const archiveStatus = blockArchive?.getStatus?.() || {};
+    const snapshots = [
+      inspectSnapshotFile(RPC_STATE_FILE, "rpc-envelope"),
+      inspectSnapshotFile(MANUAL_SNAPSHOT_FILE, "legacy-json"),
+      inspectSnapshotFile(STATE_FILE, "opaque")
+    ];
+    return res.json({
+      ok: true,
+      readOnly: true,
+      stateFilesModified: false,
+      chainId: Number.parseInt(await rpc("eth_chainId"), 16),
+      forkBaseline: blockArchive?.baselineNumber ?? null,
+      archiveFile: blockArchive?.file ? path.basename(blockArchive.file) : null,
+      archiveTip: blockArchive?.lastArchivedNumber ?? null,
+      archiveTipHash: blockArchive?.lastArchivedHash ?? null,
+      activeBlock: Number(BigInt(activeHex)),
+      activeBlockHash: activeBlock?.hash || null,
+      recoveryBlocked,
+      recoveryError,
+      snapshots
+    });
+  } catch (err) {
+    return res.status(500).json({
+      ok: false,
+      readOnly: true,
+      stateFilesModified: false,
+      error: String(err.message || "Snapshot audit failed").slice(0, 500)
+    });
+  }
+});
+
+app.get("/admin/recovery-block-audit", adminLimiter, requireAdmin, async (req, res) => {
+  // Read-only inspection of one archived block. This endpoint deliberately
+  // does not replay transactions, mutate snapshots, or authorize state replacement.
+  try {
+    if (!blockArchive) throw new Error("BLOCK_ARCHIVE_UNAVAILABLE");
+    const requested = req.query.blockNumber === undefined
+      ? blockArchive.lastArchivedNumber
+      : Number(req.query.blockNumber);
+    if (!Number.isSafeInteger(requested) || requested < 0) {
+      return res.status(400).json({ ok: false, readOnly: true, error: "INVALID_BLOCK_NUMBER" });
+    }
+    const record = blockArchive.recordsByNumber.get(requested);
+    if (!record?.block) {
+      return res.status(404).json({
+        ok: false, readOnly: true, blockNumber: requested,
+        error: "ARCHIVED_BLOCK_NOT_FOUND",
+        archiveBaseline: blockArchive.baselineNumber,
+        archiveTip: blockArchive.lastArchivedNumber
+      });
+    }
+
+    const block = record.block;
+    const receipts = Array.isArray(record.receipts) ? record.receipts : [];
+    const receiptByHash = new Map(receipts.map(receipt =>
+      [String(receipt?.transactionHash || "").toLowerCase(), receipt]));
+    const quantity = value => {
+      if (typeof value !== "string" || !/^0x[0-9a-f]+$/i.test(value)) return null;
+      try { return Number(BigInt(value)); } catch { return null; }
+    };
+    const transactionFields = [
+      "hash", "type", "chainId", "nonce", "from", "to", "value", "gas",
+      "gasPrice", "maxFeePerGas", "maxPriorityFeePerGas", "input", "data",
+      "v", "r", "s", "yParity", "accessList", "blobVersionedHashes",
+      "maxFeePerBlobGas", "authorizationList", "blockHash", "blockNumber",
+      "transactionIndex"
+    ];
+    const transactions = (Array.isArray(block.transactions) ? block.transactions : []).map(tx => {
+      if (!tx || typeof tx !== "object") return { transactionObjectAvailable: false };
+      const projected = {};
+      for (const field of transactionFields) {
+        if (tx[field] !== undefined) projected[field] = tx[field];
+      }
+      const signatureFieldsPresent = Boolean(tx.r && tx.s &&
+        (tx.v !== undefined || tx.yParity !== undefined));
+      const feeFieldsPresent = tx.gasPrice !== undefined ||
+        (tx.maxFeePerGas !== undefined && tx.maxPriorityFeePerGas !== undefined);
+      const hasExecutionFields = tx.gas !== undefined && tx.value !== undefined &&
+        (tx.input !== undefined || tx.data !== undefined) && feeFieldsPresent;
+      const receipt = receiptByHash.get(String(tx.hash || "").toLowerCase()) || null;
+      return {
+        ...projected,
+        transactionObjectAvailable: true,
+        signatureFieldsPresent,
+        feeFieldsPresent,
+        executionFieldsPresent: hasExecutionFields,
+        receiptAvailable: Boolean(receipt),
+        receipt: receipt ? {
+          transactionHash: receipt.transactionHash || null,
+          transactionIndex: receipt.transactionIndex || null,
+          blockHash: receipt.blockHash || null,
+          blockNumber: receipt.blockNumber || null,
+          status: receipt.status || null,
+          cumulativeGasUsed: receipt.cumulativeGasUsed || null,
+          gasUsed: receipt.gasUsed || null,
+          contractAddress: receipt.contractAddress || null,
+          logsBloom: receipt.logsBloom || null,
+          logs: Array.isArray(receipt.logs) ? receipt.logs : []
+        } : null
+      };
+    });
+
+    const requiredHeaderFields = [
+      "number", "hash", "parentHash", "timestamp", "gasLimit", "gasUsed",
+      "miner", "transactionsRoot", "receiptsRoot", "stateRoot", "logsBloom",
+      "extraData", "mixHash", "nonce"
+    ];
+    const forkDependentHeaderFields = [
+      "baseFeePerGas", "withdrawalsRoot", "blobGasUsed", "excessBlobGas",
+      "parentBeaconBlockRoot", "requestsHash"
+    ];
+    const missingHeaderFields = requiredHeaderFields.filter(field => block[field] === undefined || block[field] === null);
+    const activeHex = await rpc("eth_blockNumber");
+    const activeNumber = Number(BigInt(activeHex));
+    const activeBlock = await rpc("eth_getBlockByNumber", [activeHex, false]);
+    const activeIsParent = activeNumber === requested - 1 &&
+      String(activeBlock?.hash || "").toLowerCase() === String(block.parentHash || "").toLowerCase();
+
+    return res.json({
+      ok: true,
+      readOnly: true,
+      stateFilesModified: false,
+      chainId: CHAIN_ID,
+      forkBaseline: blockArchive.baselineNumber,
+      archiveTip: blockArchive.lastArchivedNumber,
+      archiveTipHash: blockArchive.lastArchivedHash,
+      blockNumber: requested,
+      blockHash: block.hash || null,
+      parentHash: block.parentHash || null,
+      blockHeader: block,
+      headerCompleteness: {
+        requiredFields: requiredHeaderFields,
+        missingRequiredFields: missingHeaderFields,
+        forkDependentFields: Object.fromEntries(forkDependentHeaderFields.map(field =>
+          [field, block[field] === undefined ? null : block[field]])),
+        requiredFieldsComplete: missingHeaderFields.length === 0
+      },
+      transactionCount: transactions.length,
+      receiptCount: receipts.length,
+      transactions,
+      receiptCountMatchesTransactionCount: receipts.length === transactions.length,
+      activeBlock: activeNumber,
+      activeBlockHash: activeBlock?.hash || null,
+      activeIsArchivedBlockParent: activeIsParent,
+      signatureValidation: "fields_present_only_not_cryptographically_verified",
+      replayAuthorized: false,
+      stateReplacementAuthorized: false,
+      stateMutationCoverage: "not_recorded",
+      warning: "Read-only structural inspection only. Complete-looking transaction fields and receipts do not prove signature validity, deterministic block reproduction, or complete EVM state. Never replay or replace state based on this report alone."
+    });
+  } catch (err) {
+    return res.status(500).json({
+      ok: false, readOnly: true, stateFilesModified: false,
+      error: String(err.message || "Recovery block audit failed").slice(0, 500)
+    });
+  }
+});
 
 app.get("/admin/recovery-audit", adminLimiter, requireAdmin, async (_req, res) => {
   try {
@@ -396,6 +672,7 @@ async function tokenBalanceRaw(address) {
 }
 
 app.post("/admin/transfer-usdt", adminLimiter, requireAdmin, requireRecoveryReady, async (req, res) => {
+  let releaseMutation = null;
   let impersonating = false;
   let from = "";
   let to = "";
@@ -408,6 +685,7 @@ app.post("/admin/transfer-usdt", adminLimiter, requireAdmin, requireRecoveryRead
   let transferLockHeld = false;
 
   try {
+    releaseMutation = await durableMutationQueue.acquire();
     const { fromAddress, toAddress, amount, chainId, requestId } = req.body || {};
     const idempotencyKey = String(req.get("Idempotency-Key") || requestId || "").trim();
     if (!/^[A-Za-z0-9._:-]{8,128}$/.test(idempotencyKey)) {
@@ -569,6 +847,26 @@ app.post("/admin/transfer-usdt", adminLimiter, requireAdmin, requireRecoveryRead
       throw httpError(502, "BLOCK_VERIFICATION_FAILED", "The receipt's block could not be independently verified.", { txHash, blockNumber: receipt.blockNumber || null });
     }
 
+    // The custom admin transfer route must obey the same durability barrier
+    // as wallet eth_sendRawTransaction before reporting a confirmed transfer.
+    await blockArchive.pollOnce();
+    const durableHeadHex = await rpc("eth_blockNumber");
+    const durableHeadNumber = Number(BigInt(durableHeadHex));
+    const durableHead = await rpc("eth_getBlockByNumber", [durableHeadHex, false]);
+    const durableArchive = blockArchive.getStatus();
+    if (!durableHead?.hash ||
+        durableArchive.lastArchivedNumber !== durableHeadNumber ||
+        durableArchive.lastArchivedHash?.toLowerCase() !== durableHead.hash.toLowerCase() ||
+        durableArchive.lastCheckpointNumber !== durableHeadNumber ||
+        durableArchive.lastCheckpointHash?.toLowerCase() !== durableHead.hash.toLowerCase() ||
+        durableArchive.checkpointPending) {
+      auditRecord = { ...auditRecord, status: "checkpoint_pending", txHash, blockNumber: receipt.blockNumber || null };
+      appendTransferAudit(auditRecord);
+      throw httpError(503, "TRANSFER_NOT_DURABLE",
+        "The transfer was mined and verified, but its matching archive/checkpoint is not yet durable. Do not submit a second transfer; inspect this transaction hash.",
+        { txHash });
+    }
+
     const transferTopic = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
     const expectedFromTopic = "0x" + from.slice(2).padStart(64, "0");
     const expectedToTopic = "0x" + to.slice(2).padStart(64, "0");
@@ -638,6 +936,7 @@ app.post("/admin/transfer-usdt", adminLimiter, requireAdmin, requireRecoveryRead
       try { await rpc("anvil_stopImpersonatingAccount", [from]); }
       catch (err) { console.error("IMPERSONATION_CLEANUP_FAILED:", { address: from, message: err.message }); }
     }
+    releaseMutation?.();
   }
 });
 
@@ -666,7 +965,9 @@ app.get("/admin/transfer-status", adminLimiter, requireAdmin, (req, res) => {
 });
 
 app.post("/admin/fund-usdt", adminLimiter, requireAdmin, requireRecoveryReady, async (req, res) => {
+  let releaseMutation = null;
   try {
+    releaseMutation = await durableMutationQueue.acquire();
     const { address, amount, gasEth = "5" } = req.body || {};
     if (!isAddress(address)) return res.status(400).json({ error: "Invalid Ethereum address" });
     const target = amountRawGuard(amount);
@@ -705,6 +1006,10 @@ app.post("/admin/fund-usdt", adminLimiter, requireAdmin, requireRecoveryReady, a
     const after = await tokenBalanceRaw(address);
     if (after !== target) return res.status(500).json({ error: "Post-funding balance verification failed" });
 
+    // anvil_setStorageAt and anvil_setBalance mutate EVM state without mining
+    // a block. Persist that state explicitly before reporting funding success.
+    const checkpoint = await blockArchive.checkpointCurrentHead();
+
     res.json({
       ok: true,
       network: "ProEshop Anvil fork only",
@@ -715,10 +1020,13 @@ app.post("/admin/fund-usdt", adminLimiter, requireAdmin, requireRecoveryReady, a
       balanceRaw: after.toString(),
       balanceUSDT: (Number(after) / 1e6).toFixed(6),
       gasETH: gas,
+      checkpoint,
       warning: "This is a local fork balance, not real USDT and cannot be transferred on Ethereum Mainnet."
     });
   } catch (err) {
     res.status(400).json({ error: String(err.message || "Funding failed").slice(0, 500) });
+  } finally {
+    releaseMutation?.();
   }
 });
 
@@ -728,14 +1036,32 @@ function amountRawGuard(value) {
 }
 
 app.post("/admin/snapshot", adminLimiter, requireAdmin, requireRecoveryReady, async (_req, res) => {
+  let releaseMutation = null;
   try {
+    releaseMutation = await durableMutationQueue.acquire();
+    const latestHex = await rpc("eth_blockNumber");
+    const latestNumber = Number(BigInt(latestHex));
+    const latestBlock = await rpc("eth_getBlockByNumber", [latestHex, false]);
+    const archiveStatus = blockArchive?.getStatus?.() || {};
+    if (!latestBlock?.hash || archiveStatus.lastArchivedNumber !== latestNumber ||
+        archiveStatus.lastArchivedHash?.toLowerCase() !== latestBlock.hash.toLowerCase()) {
+      throw new Error("SNAPSHOT_ARCHIVE_MISMATCH: wait until the archive catches up with the active Anvil head");
+    }
     const state = await rpc("anvil_dumpState", [true]);
-    const tmp = `${MANUAL_SNAPSHOT_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ state }, null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, MANUAL_SNAPSHOT_FILE);
-    res.json({ ok: true, snapshot: path.basename(MANUAL_SNAPSHOT_FILE) });
+    const verifyHex = await rpc("eth_blockNumber");
+    const verifyBlock = await rpc("eth_getBlockByNumber", [verifyHex, false]);
+    if (Number(BigInt(verifyHex)) !== latestNumber ||
+        verifyBlock?.hash?.toLowerCase() !== latestBlock.hash.toLowerCase()) {
+      throw new Error("SNAPSHOT_HEAD_CHANGED: Anvil advanced during snapshot capture; retry after archive catch-up");
+    }
+    const metadata = { blockNumber: latestNumber, blockHash: latestBlock.hash, chainId: CHAIN_ID, forkBaseline: blockArchive.baselineNumber };
+    await persistAnvilRpcState(RPC_STATE_FILE, state, metadata);
+    await persistAnvilRpcState(MANUAL_SNAPSHOT_FILE, state, metadata);
+    res.json({ ok: true, snapshots: [path.basename(RPC_STATE_FILE), path.basename(MANUAL_SNAPSHOT_FILE)], ...metadata });
   } catch (err) {
-    res.status(500).json({ error: String(err.message || "Snapshot failed") });
+    res.status(409).json({ error: String(err.message || err) });
+  } finally {
+    releaseMutation?.();
   }
 });
 
@@ -745,7 +1071,29 @@ async function main() {
   // is inconsistent. Do not truncate, rewrite, replay, or reset the archive.
   // First start Anvil at the archive's original upstream baseline, then expose
   // the RPC gateway so operators can inspect recovery data without data loss.
-  blockArchive = new BlockArchive({ dataDir: DATA_DIR, rpc, pollMs: Number(process.env.BLOCK_ARCHIVE_POLL_MS || 1000) });
+  blockArchive = new BlockArchive({
+    dataDir: DATA_DIR,
+    rpc,
+    pollMs: Number(process.env.BLOCK_ARCHIVE_POLL_MS || 1000),
+    onCheckpoint: async ({ number, hash }) => {
+      const latestHex = await rpc("eth_blockNumber");
+      const latestNumber = Number(BigInt(latestHex));
+      const latestBlock = await rpc("eth_getBlockByNumber", [latestHex, false]);
+      if (latestNumber !== number || latestBlock?.hash?.toLowerCase() !== String(hash).toLowerCase()) {
+        throw new Error("CHECKPOINT_HEAD_MISMATCH: active Anvil head differs from archived tip");
+      }
+      const state = await rpc("anvil_dumpState", [true]);
+      const verifyHex = await rpc("eth_blockNumber");
+      const verifyBlock = await rpc("eth_getBlockByNumber", [verifyHex, false]);
+      if (Number(BigInt(verifyHex)) !== number || verifyBlock?.hash?.toLowerCase() !== String(hash).toLowerCase()) {
+        throw new Error("CHECKPOINT_HEAD_CHANGED: Anvil advanced during state capture; checkpoint not written");
+      }
+      const metadata = { blockNumber: number, blockHash: hash, chainId: CHAIN_ID, forkBaseline: blockArchive.baselineNumber };
+      await persistAnvilRpcState(RPC_STATE_FILE, state, metadata);
+      await persistAnvilRpcState(MANUAL_SNAPSHOT_FILE, state, metadata);
+      console.log("ANVIL_CHECKPOINT_PERSISTED block=" + number + " hash=" + hash);
+    }
+  });
   startAnvil(blockArchive.baselineNumber);
   await waitForAnvil();
 
@@ -775,8 +1123,35 @@ async function main() {
       rpc,
       archive: blockArchive
     });
-    diagnostics.restore = "ok";
+    diagnostics.restore = restored.restored ? "ok" : "clean_initialization";
     diagnostics.restoreSource = restored.source;
+
+    if (restored.restored) {
+      // A verified restored snapshot is itself the durable checkpoint for the
+      // exact archived head. Re-register it in memory so the first wallet
+      // submission after restart does not wait for a new block to checkpoint.
+      blockArchive.markCheckpointVerified({
+        number: restored.activeNumber,
+        hash: restored.activeHash
+      });
+    } else {
+      // No archive and no snapshot is the only valid first-boot condition.
+      // Create and fsync the baseline archive record and matching full EVM
+      // checkpoint BEFORE exposing the RPC gateway to wallets or explorers.
+      if (blockArchive.lastArchivedNumber !== null || blockArchive.baselineNumber !== null) {
+        throw new Error("ANVIL_CLEAN_INIT_REFUSED: clean initialization requires an empty archive");
+      }
+      await blockArchive.pollOnce();
+      const status = blockArchive.getStatus();
+      if (status.lastArchivedNumber === null ||
+          status.lastCheckpointNumber !== status.lastArchivedNumber ||
+          status.lastCheckpointHash?.toLowerCase() !== status.lastArchivedHash?.toLowerCase() ||
+          status.checkpointPending) {
+        throw new Error("ANVIL_CLEAN_INIT_CHECKPOINT_FAILED: baseline archive and EVM snapshot are not durably aligned");
+      }
+      diagnostics.cleanBaseline = status.baselineNumber;
+      diagnostics.cleanBaselineHash = status.lastArchivedHash;
+    }
   } catch (err) {
     recoveryBlocked = true;
     recoveryError = String(err.message || err).slice(0, 500);
@@ -792,10 +1167,8 @@ async function main() {
   diagnostics.activeBlockHash = activeBlock?.hash || null;
   console.error("ANVIL_RECOVERY_DIAGNOSTICS:", JSON.stringify(diagnostics));
 
-  // Start the HTTP process regardless of a recoverable archive mismatch.
-  // RPC responses remain backed by the existing archive and/or current Anvil
-  // state. This lets the explorer and health endpoint operate while recovery
-  // is investigated, without claiming the two histories are reconciled.
+  // Do not expose the gateway unless either a verified restore or a clean
+  // baseline+checkpoint has completed. Recovery-blocked mode remains read-only.
   if (!recoveryBlocked) blockArchive.start();
   server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`RPC gateway listening on ${PORT}; Anvil is private on ${ANVIL_HOST}:${ANVIL_PORT}`);
@@ -833,17 +1206,14 @@ async function shutdown(signal) {
         throw new Error("ARCHIVE_HEAD_MISMATCH: refusing to persist a state that does not match the durable archive");
       }
     }
-    await persistAnvilRpcState(RPC_STATE_FILE, state);
-    const manualTmp = `${MANUAL_SNAPSHOT_FILE}.tmp`;
-    const manualFd = fs.openSync(manualTmp, "w", 0o600);
-    try {
-      fs.writeFileSync(manualFd, JSON.stringify({
-        state, savedAt: new Date().toISOString(),
-        blockNumber: latestHex, blockHash: latestBlock.hash
-      }, null, 2) + "\n");
-      fs.fsyncSync(manualFd);
-    } finally { fs.closeSync(manualFd); }
-    fs.renameSync(manualTmp, MANUAL_SNAPSHOT_FILE);
+    const metadata = {
+      blockNumber: Number(BigInt(latestHex)),
+      blockHash: latestBlock.hash,
+      chainId: CHAIN_ID,
+      forkBaseline: blockArchive?.baselineNumber ?? Number(BigInt(latestHex))
+    };
+    await persistAnvilRpcState(RPC_STATE_FILE, state, metadata);
+    await persistAnvilRpcState(MANUAL_SNAPSHOT_FILE, state, metadata);
     console.log(`ANVIL_STATE_PERSISTED block=${Number(BigInt(latestHex))} hash=${latestBlock.hash} file=${RPC_STATE_FILE}`);
   } catch (e) {
     console.error("ANVIL_STATE_PERSIST_FAILED:", e.message);
