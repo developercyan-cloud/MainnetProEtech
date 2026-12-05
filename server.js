@@ -255,6 +255,20 @@ async function handlePublicRpcItem(item) {
   }
   try {
     let result;
+    const isTxPath = item.method === "eth_sendRawTransaction" || item.method === "eth_estimateGas";
+    if (isTxPath) {
+      // Diagnostic only: never log signed transaction bytes or calldata.
+      console.info("RPC_TX_DIAGNOSTIC_REQUEST:", JSON.stringify({
+        method: item.method,
+        recoveryBlocked,
+        paramsCount: item.params?.length || 0,
+        timestamp: new Date().toISOString()
+      }));
+    }
+    if (item.method === "eth_sendRawTransaction" && typeof item.params?.[0] === "string") {
+      const submittedHash = keccak256(item.params[0]);
+      console.info("RPC_TX_SUBMISSION_BEGIN:", JSON.stringify({ hash: submittedHash, recoveryBlocked }));
+    }
     if (item.method === "eth_getLogs" && blockArchive) {
       const filter = { ...(item.params?.[0] || {}) };
       const archived = blockArchive.getArchivedRpcResult(item.method, [filter]);
@@ -338,6 +352,15 @@ async function handlePublicRpcItem(item) {
     }
     return item.id === undefined ? null : { jsonrpc: "2.0", id: item.id, result };
   } catch (err) {
+    if (item.method === "eth_sendRawTransaction" || item.method === "eth_estimateGas") {
+      console.error("RPC_TX_DIAGNOSTIC_ERROR:", JSON.stringify({
+        method: item.method,
+        code: err.code || null,
+        message: String(err.message || "RPC request failed").slice(0, 500),
+        recoveryBlocked,
+        timestamp: new Date().toISOString()
+      }));
+    }
     return item.id === undefined ? null : rpcError(item.id, -32000, String(err.message || "RPC request failed").slice(0, 300));
   }
 }
