@@ -47,6 +47,10 @@ export function buildAnvilArgs({
     "--compute-units-per-second", String(forkCups),
     "--retries", String(forkRetries),
     "--fork-retry-backoff", String(forkRetryBackoffMs),
+    // anvil_loadState sends the complete serialized fork state in one JSON-RPC
+    // request. The default Anvil HTTP body limit is too small for real fork
+    // snapshots and causes "Invalid request" during verified restart recovery.
+    "--no-request-size-limit",
     "--preserve-historical-states",
     "--silent"
   ];
