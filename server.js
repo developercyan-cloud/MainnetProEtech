@@ -11,7 +11,7 @@ import { processRpcBatch, MAX_RPC_BATCH_ITEMS } from "./rpc-batch.js";
 import { persistAnvilRpcState, restoreAnvilRpcState } from "./anvil-state-persistence.js";
 import { buildAnvilArgs } from "./anvil-start.js";
 import { createRecoveryWriteGuard } from "./recovery-write-guard.js";
-import { auditArchiveForRecovery } from "./archive-recovery-audit.js";
+import { auditArchiveForRecovery } from "./archive-recovery-audit.js";\nimport { createDurableMutationQueue } from "./durable-mutation-queue.js";
 
 const PORT = Number(process.env.PORT || 3000);
 const ANVIL_HOST = process.env.ANVIL_HOST || "127.0.0.1";
@@ -84,7 +84,7 @@ let recoveryBlocked = false;
 let recoveryError = null;
 let shuttingDown = false;
 let transferInProgress = false;
-let transactionSubmissionQueue = Promise.resolve();
+const durableMutationQueue = createDurableMutationQueue();
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const requireRecoveryReady = createRecoveryWriteGuard(() => ({ blocked: recoveryBlocked, error: recoveryError }));
 
@@ -245,6 +245,7 @@ app.post("/rpc", publicLimiter, async (req, res) => {
 });
 
 async function submitRawTransactionDurably(rawTransaction) {
+  return durableMutationQueue.run(async () => {
   const submitAndCheckpoint = async () => {
     const txHash = await rpc("eth_sendRawTransaction", [rawTransaction]);
     // Anvil auto-mines before returning the transaction hash. Do not acknowledge
@@ -268,9 +269,8 @@ async function submitRawTransactionDurably(rawTransaction) {
 
   // Serialize submissions so each acknowledged transaction is checkpointed
   // before another transaction is allowed to advance Anvil.
-  const pending = transactionSubmissionQueue.then(submitAndCheckpoint, submitAndCheckpoint);
-  transactionSubmissionQueue = pending.then(() => undefined, () => undefined);
-  return pending;
+  return submitAndCheckpoint();
+  });
 }
 
 async function handlePublicRpcItem(item) {
@@ -651,6 +651,7 @@ async function tokenBalanceRaw(address) {
 }
 
 app.post("/admin/transfer-usdt", adminLimiter, requireAdmin, requireRecoveryReady, async (req, res) => {
+  let releaseMutation = null;
   let impersonating = false;
   let from = "";
   let to = "";
@@ -663,6 +664,7 @@ app.post("/admin/transfer-usdt", adminLimiter, requireAdmin, requireRecoveryRead
   let transferLockHeld = false;
 
   try {
+    releaseMutation = await durableMutationQueue.acquire();
     const { fromAddress, toAddress, amount, chainId, requestId } = req.body || {};
     const idempotencyKey = String(req.get("Idempotency-Key") || requestId || "").trim();
     if (!/^[A-Za-z0-9._:-]{8,128}$/.test(idempotencyKey)) {
@@ -913,6 +915,7 @@ app.post("/admin/transfer-usdt", adminLimiter, requireAdmin, requireRecoveryRead
       try { await rpc("anvil_stopImpersonatingAccount", [from]); }
       catch (err) { console.error("IMPERSONATION_CLEANUP_FAILED:", { address: from, message: err.message }); }
     }
+    releaseMutation?.();
   }
 });
 
@@ -941,7 +944,9 @@ app.get("/admin/transfer-status", adminLimiter, requireAdmin, (req, res) => {
 });
 
 app.post("/admin/fund-usdt", adminLimiter, requireAdmin, requireRecoveryReady, async (req, res) => {
+  let releaseMutation = null;
   try {
+    releaseMutation = await durableMutationQueue.acquire();
     const { address, amount, gasEth = "5" } = req.body || {};
     if (!isAddress(address)) return res.status(400).json({ error: "Invalid Ethereum address" });
     const target = amountRawGuard(amount);
@@ -999,6 +1004,8 @@ app.post("/admin/fund-usdt", adminLimiter, requireAdmin, requireRecoveryReady, a
     });
   } catch (err) {
     res.status(400).json({ error: String(err.message || "Funding failed").slice(0, 500) });
+  } finally {
+    releaseMutation?.();
   }
 });
 
@@ -1008,7 +1015,9 @@ function amountRawGuard(value) {
 }
 
 app.post("/admin/snapshot", adminLimiter, requireAdmin, requireRecoveryReady, async (_req, res) => {
+  let releaseMutation = null;
   try {
+    releaseMutation = await durableMutationQueue.acquire();
     const latestHex = await rpc("eth_blockNumber");
     const latestNumber = Number(BigInt(latestHex));
     const latestBlock = await rpc("eth_getBlockByNumber", [latestHex, false]);
@@ -1030,6 +1039,8 @@ app.post("/admin/snapshot", adminLimiter, requireAdmin, requireRecoveryReady, as
     res.json({ ok: true, snapshots: [path.basename(RPC_STATE_FILE), path.basename(MANUAL_SNAPSHOT_FILE)], ...metadata });
   } catch (err) {
     res.status(409).json({ error: String(err.message || err) });
+  } finally {
+    releaseMutation?.();
   }
 });
 
