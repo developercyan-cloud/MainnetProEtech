@@ -1,7 +1,7 @@
 import express from "express";
 import helmet from "helmet";
 import { rateLimit } from "express-rate-limit";
-import { AbiCoder, keccak256, isAddress, toBeHex, zeroPadValue } from "ethers";
+import { AbiCoder, Transaction, keccak256, isAddress, toBeHex, zeroPadValue } from "ethers";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -118,7 +118,12 @@ async function rpc(method, params = []) {
   });
   if (!res.ok) throw new Error(`Anvil RPC HTTP ${res.status}`);
   const data = await res.json();
-  if (data.error) throw new Error(data.error.message || `RPC error ${data.error.code}`);
+  if (data.error) {
+    const error = new Error(data.error.message || `RPC error ${data.error.code}`);
+    error.rpcCode = data.error.code;
+    if (Object.prototype.hasOwnProperty.call(data.error, "data")) error.rpcData = data.error.data;
+    throw error;
+  }
   return data.result;
 }
 
@@ -255,6 +260,51 @@ async function handlePublicRpcItem(item) {
   }
   try {
     let result;
+    const isRawTransaction = item.method === "eth_sendRawTransaction";
+    let rawTransactionDiagnostic = null;
+    if (isRawTransaction) {
+      rawTransactionDiagnostic = {
+        candidateHash: null,
+        txType: null,
+        chainId: null,
+        nonce: null,
+        gasLimit: null,
+        gasPrice: null,
+        maxFeePerGas: null,
+        maxPriorityFeePerGas: null,
+        from: null,
+        to: null,
+        inputSelector: null,
+        inputBytes: null
+      };
+      const raw = item.params?.[0];
+      if (typeof raw === "string" && /^0x(?:[0-9a-fA-F]{2})+$/.test(raw)) {
+        try {
+          rawTransactionDiagnostic.candidateHash = keccak256(raw);
+          const parsed = Transaction.from(raw);
+          rawTransactionDiagnostic.txType = parsed.type;
+          rawTransactionDiagnostic.chainId = parsed.chainId?.toString() || null;
+          rawTransactionDiagnostic.nonce = parsed.nonce;
+          rawTransactionDiagnostic.gasLimit = parsed.gasLimit?.toString() || null;
+          rawTransactionDiagnostic.gasPrice = parsed.gasPrice?.toString() || null;
+          rawTransactionDiagnostic.maxFeePerGas = parsed.maxFeePerGas?.toString() || null;
+          rawTransactionDiagnostic.maxPriorityFeePerGas = parsed.maxPriorityFeePerGas?.toString() || null;
+          rawTransactionDiagnostic.from = parsed.from || null;
+          rawTransactionDiagnostic.to = parsed.to || null;
+          rawTransactionDiagnostic.inputSelector = parsed.data && parsed.data.length >= 10 ? parsed.data.slice(0, 10) : null;
+          rawTransactionDiagnostic.inputBytes = parsed.data ? Math.max(0, (parsed.data.length - 2) / 2) : 0;
+        } catch (diagnosticError) {
+          rawTransactionDiagnostic.parseError = String(diagnosticError?.message || diagnosticError).slice(0, 200);
+        }
+      } else {
+        rawTransactionDiagnostic.validationError = "raw transaction must be even-length 0x-prefixed hex";
+      }
+      console.info("RPC_TX_SUBMISSION_RECEIVED:", JSON.stringify({
+        requestId: item.id ?? null,
+        ...rawTransactionDiagnostic,
+        timestamp: new Date().toISOString()
+      }));
+    }
     if (item.method === "eth_getLogs" && blockArchive) {
       const filter = { ...(item.params?.[0] || {}) };
       const archived = blockArchive.getArchivedRpcResult(item.method, [filter]);
@@ -336,9 +386,36 @@ async function handlePublicRpcItem(item) {
         result = archived?.handled ? archived.result : await rpc(item.method, params);
       }
     }
+    if (isRawTransaction) {
+      const validReturnedHash = typeof result === "string" && /^0x[0-9a-f]{64}$/i.test(result);
+      console.info("RPC_TX_SUBMISSION_RESULT:", JSON.stringify({
+        requestId: item.id ?? null,
+        candidateHash: rawTransactionDiagnostic?.candidateHash || null,
+        returnedHash: validReturnedHash ? result : null,
+        validReturnedHash,
+        hashMatchesSignedPayload: validReturnedHash && rawTransactionDiagnostic?.candidateHash
+          ? result.toLowerCase() === rawTransactionDiagnostic.candidateHash.toLowerCase()
+          : null,
+        timestamp: new Date().toISOString()
+      }));
+    }
     return item.id === undefined ? null : { jsonrpc: "2.0", id: item.id, result };
   } catch (err) {
-    return item.id === undefined ? null : rpcError(item.id, -32000, String(err.message || "RPC request failed").slice(0, 300));
+    if (isRawTransaction) {
+      console.error("RPC_TX_SUBMISSION_REJECTED:", JSON.stringify({
+        requestId: item.id ?? null,
+        candidateHash: rawTransactionDiagnostic?.candidateHash || null,
+        upstreamErrorCode: Number.isInteger(err.rpcCode) ? err.rpcCode : null,
+        upstreamErrorData: err.rpcData ?? null,
+        message: String(err.message || "RPC request failed").slice(0, 500),
+        timestamp: new Date().toISOString()
+      }));
+    }
+    if (item.id === undefined) return null;
+    const code = Number.isInteger(err.rpcCode) ? err.rpcCode : -32000;
+    const response = rpcError(item.id, code, String(err.message || "RPC request failed").slice(0, 300));
+    if (err.rpcData !== undefined) response.error.data = err.rpcData;
+    return response;
   }
 }
 
