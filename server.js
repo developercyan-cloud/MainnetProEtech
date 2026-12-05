@@ -1103,8 +1103,35 @@ async function main() {
       rpc,
       archive: blockArchive
     });
-    diagnostics.restore = "ok";
+    diagnostics.restore = restored.restored ? "ok" : "clean_initialization";
     diagnostics.restoreSource = restored.source;
+
+    if (restored.restored) {
+      // A verified restored snapshot is itself the durable checkpoint for the
+      // exact archived head. Re-register it in memory so the first wallet
+      // submission after restart does not wait for a new block to checkpoint.
+      blockArchive.markCheckpointVerified({
+        number: restored.activeNumber,
+        hash: restored.activeHash
+      });
+    } else {
+      // No archive and no snapshot is the only valid first-boot condition.
+      // Create and fsync the baseline archive record and matching full EVM
+      // checkpoint BEFORE exposing the RPC gateway to wallets or explorers.
+      if (blockArchive.lastArchivedNumber !== null || blockArchive.baselineNumber !== null) {
+        throw new Error("ANVIL_CLEAN_INIT_REFUSED: clean initialization requires an empty archive");
+      }
+      await blockArchive.pollOnce();
+      const status = blockArchive.getStatus();
+      if (status.lastArchivedNumber === null ||
+          status.lastCheckpointNumber !== status.lastArchivedNumber ||
+          status.lastCheckpointHash?.toLowerCase() !== status.lastArchivedHash?.toLowerCase() ||
+          status.checkpointPending) {
+        throw new Error("ANVIL_CLEAN_INIT_CHECKPOINT_FAILED: baseline archive and EVM snapshot are not durably aligned");
+      }
+      diagnostics.cleanBaseline = status.baselineNumber;
+      diagnostics.cleanBaselineHash = status.lastArchivedHash;
+    }
   } catch (err) {
     recoveryBlocked = true;
     recoveryError = String(err.message || err).slice(0, 500);
@@ -1120,10 +1147,8 @@ async function main() {
   diagnostics.activeBlockHash = activeBlock?.hash || null;
   console.error("ANVIL_RECOVERY_DIAGNOSTICS:", JSON.stringify(diagnostics));
 
-  // Start the HTTP process regardless of a recoverable archive mismatch.
-  // RPC responses remain backed by the existing archive and/or current Anvil
-  // state. This lets the explorer and health endpoint operate while recovery
-  // is investigated, without claiming the two histories are reconciled.
+  // Do not expose the gateway unless either a verified restore or a clean
+  // baseline+checkpoint has completed. Recovery-blocked mode remains read-only.
   if (!recoveryBlocked) blockArchive.start();
   server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`RPC gateway listening on ${PORT}; Anvil is private on ${ANVIL_HOST}:${ANVIL_PORT}`);
