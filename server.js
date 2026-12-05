@@ -739,6 +739,49 @@ app.post("/admin/snapshot", adminLimiter, requireAdmin, requireRecoveryReady, as
   }
 });
 
+/**
+ * Re-anchor Anvil's time manager only after the existing persisted state has
+ * been restored successfully. This affects timestamps of future mined blocks;
+ * it does not rewrite the current canonical head or persisted snapshots.
+ */
+async function synchronizeAnvilClock() {
+  const chainId = Number.parseInt(await rpc("eth_chainId"), 16);
+  if (chainId !== 1) throw new Error(`ANVIL_CLOCK_CHAIN_ID_MISMATCH: expected 1, got ${chainId}`);
+
+  const beforeHex = await rpc("eth_blockNumber");
+  const before = await rpc("eth_getBlockByNumber", [beforeHex, false]);
+  if (!before?.hash || !before?.timestamp) {
+    throw new Error("ANVIL_CLOCK_HEAD_UNVERIFIABLE: refusing to adjust time without a canonical head");
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  const headTimestamp = Number(BigInt(before.timestamp));
+  const driftSeconds = now - headTimestamp;
+  const configuredThreshold = Number(process.env.ANVIL_CLOCK_DRIFT_THRESHOLD_SECONDS || 60);
+  const threshold = Number.isFinite(configuredThreshold) ? Math.max(60, configuredThreshold) : 60;
+
+  if (driftSeconds <= threshold) {
+    console.log("ANVIL_CLOCK_SYNC_SKIPPED:", JSON.stringify({
+      reason: driftSeconds < -threshold ? "node_clock_ahead_no_backward_adjustment" : "within_threshold",
+      systemTimestamp: now, headTimestamp, driftSeconds
+    }));
+    return { adjusted: false, driftSeconds };
+  }
+
+  const result = await rpc("anvil_setTime", [now]);
+  const afterHex = await rpc("eth_blockNumber");
+  const after = await rpc("eth_getBlockByNumber", [afterHex, false]);
+  if (afterHex !== beforeHex || String(after?.hash || "").toLowerCase() !== before.hash.toLowerCase()) {
+    throw new Error("ANVIL_CLOCK_SYNC_CHANGED_CANONICAL_HEAD: existing head changed; writes must remain blocked");
+  }
+
+  console.log("ANVIL_CLOCK_SYNC_APPLIED:", JSON.stringify({
+    systemTimestamp: now, previousHeadTimestamp: headTimestamp,
+    driftSeconds, anvilSetTimeResult: result, canonicalHeadUnchanged: true
+  }));
+  return { adjusted: true, driftSeconds };
+}
+
 let server;
 async function main() {
   // The service must stay reachable for diagnostics even when persisted state
@@ -777,6 +820,8 @@ async function main() {
     });
     diagnostics.restore = "ok";
     diagnostics.restoreSource = restored.source;
+    await synchronizeAnvilClock();
+    diagnostics.clockSync = "ok";
   } catch (err) {
     recoveryBlocked = true;
     recoveryError = String(err.message || err).slice(0, 500);
