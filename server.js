@@ -870,6 +870,7 @@ async function main() {
   await waitForAnvil();
 
   const diagnostics = {
+    anvilClientVersion: await rpc("web3_clientVersion"),
     chainId: Number.parseInt(await rpc("eth_chainId"), 16),
     forkBaseline: blockArchive.baselineNumber,
     archiveTip: blockArchive.lastArchivedNumber,
