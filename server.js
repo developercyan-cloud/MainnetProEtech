@@ -697,6 +697,26 @@ app.post("/admin/transfer-usdt", adminLimiter, requireAdmin, requireRecoveryRead
       throw httpError(502, "BLOCK_VERIFICATION_FAILED", "The receipt's block could not be independently verified.", { txHash, blockNumber: receipt.blockNumber || null });
     }
 
+    // The custom admin transfer route must obey the same durability barrier
+    // as wallet eth_sendRawTransaction before reporting a confirmed transfer.
+    await blockArchive.pollOnce();
+    const durableHeadHex = await rpc("eth_blockNumber");
+    const durableHeadNumber = Number(BigInt(durableHeadHex));
+    const durableHead = await rpc("eth_getBlockByNumber", [durableHeadHex, false]);
+    const durableArchive = blockArchive.getStatus();
+    if (!durableHead?.hash ||
+        durableArchive.lastArchivedNumber !== durableHeadNumber ||
+        durableArchive.lastArchivedHash?.toLowerCase() !== durableHead.hash.toLowerCase() ||
+        durableArchive.lastCheckpointNumber !== durableHeadNumber ||
+        durableArchive.lastCheckpointHash?.toLowerCase() !== durableHead.hash.toLowerCase() ||
+        durableArchive.checkpointPending) {
+      auditRecord = { ...auditRecord, status: "checkpoint_pending", txHash, blockNumber: receipt.blockNumber || null };
+      appendTransferAudit(auditRecord);
+      throw httpError(503, "TRANSFER_NOT_DURABLE",
+        "The transfer was mined and verified, but its matching archive/checkpoint is not yet durable. Do not submit a second transfer; inspect this transaction hash.",
+        { txHash });
+    }
+
     const transferTopic = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
     const expectedFromTopic = "0x" + from.slice(2).padStart(64, "0");
     const expectedToTopic = "0x" + to.slice(2).padStart(64, "0");
