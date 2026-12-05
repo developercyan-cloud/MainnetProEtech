@@ -84,6 +84,7 @@ let recoveryBlocked = false;
 let recoveryError = null;
 let shuttingDown = false;
 let transferInProgress = false;
+let transactionSubmissionQueue = Promise.resolve();
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const requireRecoveryReady = createRecoveryWriteGuard(() => ({ blocked: recoveryBlocked, error: recoveryError }));
 
@@ -242,6 +243,35 @@ app.post("/rpc", publicLimiter, async (req, res) => {
   const result = await handlePublicRpcItem(payload);
   res.json(result);
 });
+
+async function submitRawTransactionDurably(rawTransaction) {
+  const submitAndCheckpoint = async () => {
+    const txHash = await rpc("eth_sendRawTransaction", [rawTransaction]);
+    // Anvil auto-mines before returning the transaction hash. Do not acknowledge
+    // success to the wallet until the block, receipts and matching EVM checkpoint
+    // have all been durably written.
+    await blockArchive.pollOnce();
+    const latestHex = await rpc("eth_blockNumber");
+    const latestNumber = Number(BigInt(latestHex));
+    const latestBlock = await rpc("eth_getBlockByNumber", [latestHex, false]);
+    const archiveStatus = blockArchive.getStatus();
+    if (!latestBlock?.hash ||
+        archiveStatus.lastArchivedNumber !== latestNumber ||
+        archiveStatus.lastArchivedHash?.toLowerCase() !== latestBlock.hash.toLowerCase() ||
+        archiveStatus.lastCheckpointNumber !== latestNumber ||
+        archiveStatus.lastCheckpointHash?.toLowerCase() !== latestBlock.hash.toLowerCase() ||
+        archiveStatus.checkpointPending) {
+      throw new Error("TX_SUBMISSION_NOT_DURABLE: transaction may be mined but its matching archive/checkpoint is not yet confirmed; txHash=" + String(txHash));
+    }
+    return txHash;
+  };
+
+  // Serialize submissions so each acknowledged transaction is checkpointed
+  // before another transaction is allowed to advance Anvil.
+  const pending = transactionSubmissionQueue.then(submitAndCheckpoint, submitAndCheckpoint);
+  transactionSubmissionQueue = pending.then(() => undefined, () => undefined);
+  return pending;
+}
 
 async function handlePublicRpcItem(item) {
   if (!validRpcPayload(item)) return rpcError(item?.id, -32600, "Invalid JSON-RPC request");
