@@ -222,6 +222,23 @@ export class BlockArchive {
     }
   }
 
+  async checkpointCurrentHead() {
+    if (!this.onCheckpoint) throw new Error("CHECKPOINT_CALLBACK_UNAVAILABLE");
+    const latestHex = await this.rpc("eth_blockNumber");
+    const latestNumber = Number(BigInt(latestHex));
+    const latestBlock = await this.rpc("eth_getBlockByNumber", [latestHex, false]);
+    if (!latestBlock?.hash || latestNumber !== this.lastArchivedNumber ||
+        latestBlock.hash.toLowerCase() !== String(this.lastArchivedHash || "").toLowerCase()) {
+      throw new Error("CHECKPOINT_ARCHIVE_HEAD_MISMATCH: refusing to snapshot an unarchived or divergent state");
+    }
+    this.checkpointPending = true;
+    await this.onCheckpoint({ number: latestNumber, hash: latestBlock.hash });
+    this.lastCheckpointNumber = latestNumber;
+    this.lastCheckpointHash = latestBlock.hash;
+    this.checkpointPending = false;
+    return { number: latestNumber, hash: latestBlock.hash };
+  }
+
   start() {
     if (this.running) return;
     this.running = true;
