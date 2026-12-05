@@ -95,8 +95,25 @@ async function verifyLoadedSnapshot({ rpc, archive, source }) {
  * snapshot active.
  */
 export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, archive }) {
-  const rpcSnapshot = readSnapshot(filePath, false);
-  const legacySnapshot = readSnapshot(legacyFilePath, true);
+  // A malformed optional RPC snapshot must not prevent trying the independent
+  // manual snapshot. In particular, never let readSnapshot() throw before the
+  // archive-matching legacy candidate has had a chance to recover the chain.
+  const failures = [];
+  let rpcSnapshot = null;
+  let legacySnapshot = null;
+
+  try {
+    rpcSnapshot = readSnapshot(filePath, false);
+  } catch (err) {
+    failures.push(`RPC snapshot ${filePath}: ${String(err?.message || err)}`);
+  }
+
+  try {
+    legacySnapshot = readSnapshot(legacyFilePath, true);
+  } catch (err) {
+    failures.push(`Manual snapshot ${legacyFilePath}: ${String(err?.message || err)}`);
+  }
+
   const hasArchive = archive?.lastArchivedNumber !== null &&
     archive?.lastArchivedNumber !== undefined;
 
@@ -129,7 +146,6 @@ export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, arch
     return { restored: false, source: null };
   }
 
-  const failures = [];
   for (const candidate of candidates) {
     try {
       await rpc("anvil_loadState", [candidate.snapshot.state]);
