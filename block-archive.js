@@ -14,6 +14,8 @@ export class BlockArchive {
     this.pollMs = pollMs;
     this.onCheckpoint = typeof onCheckpoint === "function" ? onCheckpoint : null;
     this.checkpointPending = false;
+    this.lastCheckpointNumber = null;
+    this.lastCheckpointHash = null;
     this.recordsByNumber = new Map();
     this.recordsByHash = new Map();
     this.transactions = new Map();
@@ -183,6 +185,8 @@ export class BlockArchive {
       if (this.onCheckpoint) {
         this.checkpointPending = true;
         await this.onCheckpoint({ number: latest, hash: baselineBlock.hash });
+        this.lastCheckpointNumber = latest;
+        this.lastCheckpointHash = baselineBlock.hash;
         this.checkpointPending = false;
       }
       return;
@@ -212,6 +216,8 @@ export class BlockArchive {
     this.lastError = null;
     if (this.onCheckpoint && this.checkpointPending && this.lastArchivedNumber !== null) {
       await this.onCheckpoint({ number: this.lastArchivedNumber, hash: this.lastArchivedHash });
+      this.lastCheckpointNumber = this.lastArchivedNumber;
+      this.lastCheckpointHash = this.lastArchivedHash;
       this.checkpointPending = false;
     }
   }
@@ -367,7 +373,10 @@ export class BlockArchive {
       lastArchivedNumber: this.lastArchivedNumber,
       lastArchivedHash: this.lastArchivedHash,
       baselineNumber: this.baselineNumber,
-      lastError: this.lastError
+      lastError: this.lastError,
+      checkpointPending: this.checkpointPending,
+      lastCheckpointNumber: this.lastCheckpointNumber,
+      lastCheckpointHash: this.lastCheckpointHash
     };
   }
 }
