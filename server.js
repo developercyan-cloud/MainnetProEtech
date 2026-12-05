@@ -853,6 +853,10 @@ app.post("/admin/fund-usdt", adminLimiter, requireAdmin, requireRecoveryReady, a
     const after = await tokenBalanceRaw(address);
     if (after !== target) return res.status(500).json({ error: "Post-funding balance verification failed" });
 
+    // anvil_setStorageAt and anvil_setBalance mutate EVM state without mining
+    // a block. Persist that state explicitly before reporting funding success.
+    const checkpoint = await blockArchive.checkpointCurrentHead();
+
     res.json({
       ok: true,
       network: "ProEshop Anvil fork only",
@@ -863,6 +867,7 @@ app.post("/admin/fund-usdt", adminLimiter, requireAdmin, requireRecoveryReady, a
       balanceRaw: after.toString(),
       balanceUSDT: (Number(after) / 1e6).toFixed(6),
       gasETH: gas,
+      checkpoint,
       warning: "This is a local fork balance, not real USDT and cannot be transferred on Ethereum Mainnet."
     });
   } catch (err) {
