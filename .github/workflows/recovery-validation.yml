@@ -8,6 +8,7 @@ on:
   push:
     branches:
       - fix/recover-valid-manual-snapshot
+      - fix/recovery-and-clock-sync
 
 permissions:
   contents: read
