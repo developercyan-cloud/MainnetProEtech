@@ -258,10 +258,10 @@ async function handlePublicRpcItem(item) {
     return item.id === undefined ? null :
       rpcError(item.id, -32000, "Fork recovery is blocked; transaction submission is disabled until state and archive are reconciled");
   }
+  const isRawTransaction = item.method === "eth_sendRawTransaction";
+  let rawTransactionDiagnostic = null;
   try {
     let result;
-    const isRawTransaction = item.method === "eth_sendRawTransaction";
-    let rawTransactionDiagnostic = null;
     if (isRawTransaction) {
       rawTransactionDiagnostic = {
         candidateHash: null,
