@@ -382,6 +382,19 @@ export class BlockArchive {
     }
   }
 
+  markCheckpointVerified({ number, hash }) {
+    if (!Number.isSafeInteger(number) || !/^0x[0-9a-f]{64}$/i.test(hash || "")) {
+      throw new Error("CHECKPOINT_VERIFICATION_METADATA_INVALID");
+    }
+    if (this.lastArchivedNumber !== number ||
+        String(this.lastArchivedHash || "").toLowerCase() !== hash.toLowerCase()) {
+      throw new Error("CHECKPOINT_VERIFICATION_ARCHIVE_MISMATCH");
+    }
+    this.lastCheckpointNumber = number;
+    this.lastCheckpointHash = hash.toLowerCase();
+    this.checkpointPending = false;
+  }
+
   getStatus() {
     return {
       file: this.file,
