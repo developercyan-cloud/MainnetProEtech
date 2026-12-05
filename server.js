@@ -286,6 +286,14 @@ async function handlePublicRpcItem(item) {
   }
   try {
     let result;
+    const feeQuoteMethod = ["eth_gasPrice", "eth_maxPriorityFeePerGas", "eth_feeHistory"].includes(item.method);
+    if (feeQuoteMethod) {
+      console.info("RPC_FEE_QUOTE_REQUEST:", JSON.stringify({
+        method: item.method,
+        params: item.method === "eth_feeHistory" ? item.params : undefined,
+        timestamp: new Date().toISOString()
+      }));
+    }
     if (item.method === "eth_getLogs" && blockArchive) {
       const filter = { ...(item.params?.[0] || {}) };
       const archived = blockArchive.getArchivedRpcResult(item.method, [filter]);
@@ -370,6 +378,18 @@ async function handlePublicRpcItem(item) {
           result = archived?.handled ? archived.result : await rpc(item.method, params);
         }
       }
+    }
+    if (feeQuoteMethod) {
+      console.info("RPC_FEE_QUOTE_RESULT:", JSON.stringify({
+        method: item.method,
+        result: item.method === "eth_feeHistory" ? {
+          oldestBlock: result?.oldestBlock,
+          baseFeePerGas: result?.baseFeePerGas,
+          gasUsedRatio: result?.gasUsedRatio,
+          reward: result?.reward
+        } : result,
+        timestamp: new Date().toISOString()
+      }));
     }
     return item.id === undefined ? null : { jsonrpc: "2.0", id: item.id, result };
   } catch (err) {
