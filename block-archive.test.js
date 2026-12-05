@@ -252,3 +252,24 @@ test("keeps checkpoint pending after failure and retries the exact archived head
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("explicitly checkpoints state-only mutations at the exact archived head", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-archive-explicit-checkpoint-"));
+  try {
+    const f = fixtureRpc();
+    const seen = [];
+    const archive = new BlockArchive({
+      dataDir: dir,
+      rpc: f.rpc,
+      onCheckpoint: async ({ number, hash }) => { seen.push({ number, hash }); }
+    });
+    await archive.pollOnce();
+    const result = await archive.checkpointCurrentHead();
+    assert.deepEqual(result, { number: 16, hash: f.block ? hash(16) : hash(16) });
+    assert.equal(archive.getStatus().lastCheckpointNumber, 16);
+    assert.equal(archive.getStatus().checkpointPending, false);
+    assert.equal(seen.length, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
