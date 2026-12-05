@@ -362,8 +362,12 @@ async function handlePublicRpcItem(item) {
             blockArchive?.lastArchivedNumber !== null && blockArchive?.lastArchivedNumber !== undefined) {
           params[0] = "0x" + blockArchive.lastArchivedNumber.toString(16);
         }
-        const archived = blockArchive?.getArchivedRpcResult(item.method, params);
-        result = archived?.handled ? archived.result : await rpc(item.method, params);
+        if (item.method === "eth_sendRawTransaction") {
+          result = await submitRawTransactionDurably(params[0]);
+        } else {
+          const archived = blockArchive?.getArchivedRpcResult(item.method, params);
+          result = archived?.handled ? archived.result : await rpc(item.method, params);
+        }
       }
     }
     return item.id === undefined ? null : { jsonrpc: "2.0", id: item.id, result };
