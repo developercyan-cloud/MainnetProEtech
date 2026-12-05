@@ -2,9 +2,14 @@ name: Recovery validation
 
 on:
   pull_request:
-    branches: [main, fix/block-all-writes-during-recovery]
+    branches:
+      - fix/anvil-clock-sync-after-restore
+      - main
   push:
-    branches: [fix/verified-archive-recovery-preflight-v2]
+    branches:
+      - fix/recover-valid-manual-snapshot
+      - fix/recovery-and-clock-sync
+      - fix/restore-transactions-keep-recovery
 
 permissions:
   contents: read
