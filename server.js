@@ -480,6 +480,133 @@ app.get("/admin/snapshot-audit", adminLimiter, requireAdmin, async (_req, res) =
   }
 });
 
+app.get("/admin/recovery-block-audit", adminLimiter, requireAdmin, async (req, res) => {
+  // Read-only inspection of one archived block. This endpoint deliberately
+  // does not replay transactions, mutate snapshots, or authorize state replacement.
+  try {
+    if (!blockArchive) throw new Error("BLOCK_ARCHIVE_UNAVAILABLE");
+    const requested = req.query.blockNumber === undefined
+      ? blockArchive.lastArchivedNumber
+      : Number(req.query.blockNumber);
+    if (!Number.isSafeInteger(requested) || requested < 0) {
+      return res.status(400).json({ ok: false, readOnly: true, error: "INVALID_BLOCK_NUMBER" });
+    }
+    const record = blockArchive.recordsByNumber.get(requested);
+    if (!record?.block) {
+      return res.status(404).json({
+        ok: false, readOnly: true, blockNumber: requested,
+        error: "ARCHIVED_BLOCK_NOT_FOUND",
+        archiveBaseline: blockArchive.baselineNumber,
+        archiveTip: blockArchive.lastArchivedNumber
+      });
+    }
+
+    const block = record.block;
+    const receipts = Array.isArray(record.receipts) ? record.receipts : [];
+    const receiptByHash = new Map(receipts.map(receipt =>
+      [String(receipt?.transactionHash || "").toLowerCase(), receipt]));
+    const quantity = value => {
+      if (typeof value !== "string" || !/^0x[0-9a-f]+$/i.test(value)) return null;
+      try { return Number(BigInt(value)); } catch { return null; }
+    };
+    const transactionFields = [
+      "hash", "type", "chainId", "nonce", "from", "to", "value", "gas",
+      "gasPrice", "maxFeePerGas", "maxPriorityFeePerGas", "input", "data",
+      "v", "r", "s", "yParity", "accessList", "blobVersionedHashes",
+      "maxFeePerBlobGas", "authorizationList", "blockHash", "blockNumber",
+      "transactionIndex"
+    ];
+    const transactions = (Array.isArray(block.transactions) ? block.transactions : []).map(tx => {
+      if (!tx || typeof tx !== "object") return { transactionObjectAvailable: false };
+      const projected = {};
+      for (const field of transactionFields) {
+        if (tx[field] !== undefined) projected[field] = tx[field];
+      }
+      const signatureFieldsPresent = Boolean(tx.r && tx.s &&
+        (tx.v !== undefined || tx.yParity !== undefined));
+      const feeFieldsPresent = tx.gasPrice !== undefined ||
+        (tx.maxFeePerGas !== undefined && tx.maxPriorityFeePerGas !== undefined);
+      const hasExecutionFields = tx.gas !== undefined && tx.value !== undefined &&
+        (tx.input !== undefined || tx.data !== undefined) && feeFieldsPresent;
+      const receipt = receiptByHash.get(String(tx.hash || "").toLowerCase()) || null;
+      return {
+        ...projected,
+        transactionObjectAvailable: true,
+        signatureFieldsPresent,
+        feeFieldsPresent,
+        executionFieldsPresent: hasExecutionFields,
+        receiptAvailable: Boolean(receipt),
+        receipt: receipt ? {
+          transactionHash: receipt.transactionHash || null,
+          transactionIndex: receipt.transactionIndex || null,
+          blockHash: receipt.blockHash || null,
+          blockNumber: receipt.blockNumber || null,
+          status: receipt.status || null,
+          cumulativeGasUsed: receipt.cumulativeGasUsed || null,
+          gasUsed: receipt.gasUsed || null,
+          contractAddress: receipt.contractAddress || null,
+          logsBloom: receipt.logsBloom || null,
+          logs: Array.isArray(receipt.logs) ? receipt.logs : []
+        } : null
+      };
+    });
+
+    const requiredHeaderFields = [
+      "number", "hash", "parentHash", "timestamp", "gasLimit", "gasUsed",
+      "miner", "transactionsRoot", "receiptsRoot", "stateRoot", "logsBloom",
+      "extraData", "mixHash", "nonce"
+    ];
+    const forkDependentHeaderFields = [
+      "baseFeePerGas", "withdrawalsRoot", "blobGasUsed", "excessBlobGas",
+      "parentBeaconBlockRoot", "requestsHash"
+    ];
+    const missingHeaderFields = requiredHeaderFields.filter(field => block[field] === undefined || block[field] === null);
+    const activeHex = await rpc("eth_blockNumber");
+    const activeNumber = Number(BigInt(activeHex));
+    const activeBlock = await rpc("eth_getBlockByNumber", [activeHex, false]);
+    const activeIsParent = activeNumber === requested - 1 &&
+      String(activeBlock?.hash || "").toLowerCase() === String(block.parentHash || "").toLowerCase();
+
+    return res.json({
+      ok: true,
+      readOnly: true,
+      stateFilesModified: false,
+      chainId: CHAIN_ID,
+      forkBaseline: blockArchive.baselineNumber,
+      archiveTip: blockArchive.lastArchivedNumber,
+      archiveTipHash: blockArchive.lastArchivedHash,
+      blockNumber: requested,
+      blockHash: block.hash || null,
+      parentHash: block.parentHash || null,
+      blockHeader: block,
+      headerCompleteness: {
+        requiredFields: requiredHeaderFields,
+        missingRequiredFields: missingHeaderFields,
+        forkDependentFields: Object.fromEntries(forkDependentHeaderFields.map(field =>
+          [field, block[field] === undefined ? null : block[field]])),
+        requiredFieldsComplete: missingHeaderFields.length === 0
+      },
+      transactionCount: transactions.length,
+      receiptCount: receipts.length,
+      transactions,
+      receiptCountMatchesTransactionCount: receipts.length === transactions.length,
+      activeBlock: activeNumber,
+      activeBlockHash: activeBlock?.hash || null,
+      activeIsArchivedBlockParent: activeIsParent,
+      signatureValidation: "fields_present_only_not_cryptographically_verified",
+      replayAuthorized: false,
+      stateReplacementAuthorized: false,
+      stateMutationCoverage: "not_recorded",
+      warning: "Read-only structural inspection only. Complete-looking transaction fields and receipts do not prove signature validity, deterministic block reproduction, or complete EVM state. Never replay or replace state based on this report alone."
+    });
+  } catch (err) {
+    return res.status(500).json({
+      ok: false, readOnly: true, stateFilesModified: false,
+      error: String(err.message || "Recovery block audit failed").slice(0, 500)
+    });
+  }
+});
+
 app.get("/admin/recovery-audit", adminLimiter, requireAdmin, async (_req, res) => {
   try {
     const report = auditArchiveForRecovery({ archive: blockArchive, expectedChainId: 1, configuredChainId: CHAIN_ID });
