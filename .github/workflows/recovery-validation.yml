@@ -9,6 +9,7 @@ on:
     branches:
       - fix/recover-valid-manual-snapshot
       - fix/recovery-and-clock-sync
+      - fix/restore-transactions-keep-recovery
 
 permissions:
   contents: read
