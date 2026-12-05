@@ -217,3 +217,38 @@ test("treats latest and pending tags correctly in archived log queries", async (
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("keeps checkpoint pending after failure and retries the exact archived head", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-archive-checkpoint-"));
+  try {
+    const f = fixtureRpc();
+    let failNext = false;
+    const checkpoints = [];
+    const archive = new BlockArchive({
+      dataDir: dir,
+      rpc: f.rpc,
+      onCheckpoint: async ({ number, hash }) => {
+        checkpoints.push({ number, hash });
+        if (failNext) {
+          failNext = false;
+          throw new Error("simulated snapshot write failure");
+        }
+      }
+    });
+    await archive.pollOnce();
+    assert.equal(archive.getStatus().lastCheckpointNumber, 16);
+    f.setLatest(17);
+    failNext = true;
+    await assert.rejects(() => archive.pollOnce(), /simulated snapshot write failure/);
+    assert.equal(archive.getStatus().checkpointPending, true);
+    assert.equal(archive.getStatus().lastCheckpointNumber, 16);
+    await archive.pollOnce();
+    const status = archive.getStatus();
+    assert.equal(status.checkpointPending, false);
+    assert.equal(status.lastCheckpointNumber, 17);
+    assert.equal(status.lastCheckpointHash, f.block.hash);
+    assert.deepEqual(checkpoints.map(item => item.number), [16, 17, 17]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
