@@ -4,10 +4,10 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends curl ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && curl -L https://foundry.paradigm.xyz | bash \
- && /root/.foundry/bin/foundryup --install v1.10.1
+ && /root/.foundry/bin/foundryup --install v1.8.5
 
 ENV PATH="/root/.foundry/bin:${PATH}"
-ENV FOUNDRY_VERSION=v1.10.1
+ENV FOUNDRY_VERSION=v1.8.5
 WORKDIR /app
 
 COPY package.json ./
