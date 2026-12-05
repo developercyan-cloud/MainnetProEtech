@@ -48,6 +48,9 @@ export function buildAnvilArgs({
     "--retries", String(forkRetries),
     "--fork-retry-backoff", String(forkRetryBackoffMs),
     "--preserve-historical-states",
+    // The verified manual dump is ~28 MB; Anvil defaults to a 2 MB JSON-RPC
+    // request cap. RPC is bound to loopback only, so disable that cap locally.
+    "--no-request-size-limit",
     "--silent"
   ];
 
