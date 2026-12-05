@@ -123,8 +123,15 @@ export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, arch
     candidates.push({ snapshot, source });
   };
   if (hasArchive) {
-    if (legacySnapshot && legacySnapshot.blockNumber === archive.lastArchivedNumber &&
-        legacySnapshot.blockHash === String(archive.lastArchivedHash || "").toLowerCase()) add(legacySnapshot, legacyFilePath);
+    // Prefer a legacy snapshot with exact archive metadata. If it has no
+    // block metadata, probe it first and verify the restored archive-tip hash
+    // before falling back to the RPC snapshot. Never trust savedAt alone.
+    const legacyMatchesArchive = legacySnapshot &&
+      legacySnapshot.blockNumber === archive.lastArchivedNumber &&
+      legacySnapshot.blockHash === String(archive.lastArchivedHash || "").toLowerCase();
+    const legacyHasNoBlockMetadata = legacySnapshot &&
+      legacySnapshot.blockNumber === null && legacySnapshot.blockHash === null;
+    if (legacyMatchesArchive || legacyHasNoBlockMetadata) add(legacySnapshot, legacyFilePath);
     add(rpcSnapshot, filePath);
     if (legacySnapshot) add(legacySnapshot, legacyFilePath);
   } else {
