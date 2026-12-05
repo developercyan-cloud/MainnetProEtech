@@ -265,7 +265,7 @@ test("explicitly checkpoints state-only mutations at the exact archived head", a
     });
     await archive.pollOnce();
     const result = await archive.checkpointCurrentHead();
-    assert.deepEqual(result, { number: 16, hash: f.block ? hash(16) : hash(16) });
+    assert.deepEqual(result, { number: 16, hash: hash(16) });
     assert.equal(archive.getStatus().lastCheckpointNumber, 16);
     assert.equal(archive.getStatus().checkpointPending, false);
     assert.equal(seen.length, 2);
