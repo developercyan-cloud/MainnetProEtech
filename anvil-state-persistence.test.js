@@ -203,3 +203,45 @@ test("falls back to RPC snapshot when unversioned manual snapshot does not match
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+test("falls back to archive-matching manual snapshot when RPC snapshot file is malformed", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rpc-state-"));
+  try {
+    const rpcFile = path.join(dir, "anvil-rpc-state.hex");
+    const legacyFile = path.join(dir, "manual-anvil-dump.json");
+    const archivedHash = "0x" + "c".repeat(64);
+    fs.writeFileSync(rpcFile, '{"not":"hex"}');
+    fs.writeFileSync(legacyFile, JSON.stringify({
+      state: "0xaabbcc",
+      blockNumber: "0x19547df",
+      blockHash: archivedHash
+    }));
+
+    const calls = [];
+    const archive = { lastArchivedNumber: 26560479, lastArchivedHash: archivedHash };
+    const rpc = async (method, params) => {
+      calls.push([method, params]);
+      if (method === "anvil_loadState") return true;
+      if (method === "eth_blockNumber") return "0x19547df";
+      if (method === "eth_getBlockByNumber") return { hash: archivedHash };
+      throw new Error("Unexpected RPC method " + method);
+    };
+
+    const result = await restoreAnvilRpcState({
+      filePath: rpcFile,
+      legacyFilePath: legacyFile,
+      rpc,
+      archive
+    });
+
+    assert.equal(result.restored, true);
+    assert.equal(result.source, legacyFile);
+    assert.equal(result.archivedNumber, 26560479);
+    assert.equal(result.archivedHash, archivedHash);
+    assert.equal(calls[0][0], "anvil_loadState");
+    assert.equal(calls[0][1][0], "0xaabbcc");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

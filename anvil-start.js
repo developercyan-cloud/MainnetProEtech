@@ -4,6 +4,14 @@
  * point. Pinning that block prevents a restart from silently forking at a
  * newer Mainnet head and placing archived local blocks behind the new fork.
  *
+ * IMPORTANT: Do not pass Foundry's --state option here. The persistent
+ * anvil-state.json file may be absent, empty, or left truncated by an
+ * interrupted shutdown. Anvil's --state parser runs before the HTTP RPC server
+ * is available, so using it prevents the gateway's verified recovery flow from
+ * running. The gateway instead starts Anvil at the pinned fork baseline and
+ * restores a validated anvil-rpc-state.hex / manual snapshot with
+ * anvil_loadState after Anvil is ready.
+ *
  * Mainnet is post-Merge. Explicitly selecting Prague prevents locally mined
  * fork blocks from being built with pre-Merge PoW difficulty semantics.
  * Prague is also consistent with the fork headers in this deployment
@@ -14,7 +22,6 @@ export function buildAnvilArgs({
   chainId,
   host,
   port,
-  stateFile,
   forkBlockNumber = null,
   hardfork = "prague",
   forkCups = Number(process.env.ANVIL_FORK_CUPS || 50),
@@ -37,12 +44,13 @@ export function buildAnvilArgs({
     "--hardfork", hardfork,
     "--host", host,
     "--port", String(port),
-    "--state", stateFile,
-    "--state-interval", "1",
     "--compute-units-per-second", String(forkCups),
     "--retries", String(forkRetries),
     "--fork-retry-backoff", String(forkRetryBackoffMs),
     "--preserve-historical-states",
+    // The verified manual dump is ~28 MB; Anvil defaults to a 2 MB JSON-RPC
+    // request cap. RPC is bound to loopback only, so disable that cap locally.
+    "--no-request-size-limit",
     "--silent"
   ];
 

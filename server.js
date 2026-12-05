@@ -1,7 +1,7 @@
 import express from "express";
 import helmet from "helmet";
 import { rateLimit } from "express-rate-limit";
-import { AbiCoder, keccak256, isAddress, toBeHex, zeroPadValue } from "ethers";
+import { AbiCoder, Transaction, keccak256, isAddress, toBeHex, zeroPadValue } from "ethers";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -255,6 +255,39 @@ async function handlePublicRpcItem(item) {
   }
   try {
     let result;
+    const isTxPath = item.method === "eth_sendRawTransaction" || item.method === "eth_estimateGas";
+    if (isTxPath) {
+      // Diagnostic only: never log signed transaction bytes or calldata.
+      console.info("RPC_TX_DIAGNOSTIC_REQUEST:", JSON.stringify({
+        method: item.method,
+        recoveryBlocked,
+        paramsCount: item.params?.length || 0,
+        timestamp: new Date().toISOString()
+      }));
+    }
+    if (item.method === "eth_sendRawTransaction" && typeof item.params?.[0] === "string") {
+      const submittedHash = keccak256(item.params[0]);
+      let feeDiagnostic = {};
+      try {
+        const parsedTx = Transaction.from(item.params[0]);
+        const latestBlock = await rpc("eth_getBlockByNumber", ["latest", false]);
+        feeDiagnostic = {
+          txType: parsedTx.type,
+          txMaxFeePerGas: parsedTx.maxFeePerGas?.toString() || null,
+          txMaxPriorityFeePerGas: parsedTx.maxPriorityFeePerGas?.toString() || null,
+          txGasPrice: parsedTx.gasPrice?.toString() || null,
+          latestBlockNumber: latestBlock?.number || null,
+          latestBlockBaseFeePerGas: latestBlock?.baseFeePerGas || null
+        };
+      } catch (diagnosticError) {
+        feeDiagnostic = { feeDiagnosticError: String(diagnosticError?.message || diagnosticError).slice(0, 200) };
+      }
+      console.info("RPC_TX_SUBMISSION_BEGIN:", JSON.stringify({
+        hash: submittedHash,
+        recoveryBlocked,
+        ...feeDiagnostic
+      }));
+    }
     if (item.method === "eth_getLogs" && blockArchive) {
       const filter = { ...(item.params?.[0] || {}) };
       const archived = blockArchive.getArchivedRpcResult(item.method, [filter]);
@@ -336,8 +369,32 @@ async function handlePublicRpcItem(item) {
         result = archived?.handled ? archived.result : await rpc(item.method, params);
       }
     }
+    if (["eth_gasPrice", "eth_maxPriorityFeePerGas", "eth_feeHistory"].includes(item.method)) {
+      // Fee-quote diagnostics help compare what MetaMask receives with the
+      // base fee of the block it later submits against. These fields are public.
+      console.info("RPC_FEE_QUOTE_DIAGNOSTIC:", JSON.stringify({
+        method: item.method,
+        params: item.method === "eth_feeHistory" ? item.params : undefined,
+        result: item.method === "eth_feeHistory" ? {
+          oldestBlock: result?.oldestBlock,
+          baseFeePerGas: result?.baseFeePerGas,
+          gasUsedRatio: result?.gasUsedRatio,
+          reward: result?.reward
+        } : result,
+        timestamp: new Date().toISOString()
+      }));
+    }
     return item.id === undefined ? null : { jsonrpc: "2.0", id: item.id, result };
   } catch (err) {
+    if (item.method === "eth_sendRawTransaction" || item.method === "eth_estimateGas") {
+      console.error("RPC_TX_DIAGNOSTIC_ERROR:", JSON.stringify({
+        method: item.method,
+        code: err.code || null,
+        message: String(err.message || "RPC request failed").slice(0, 500),
+        recoveryBlocked,
+        timestamp: new Date().toISOString()
+      }));
+    }
     return item.id === undefined ? null : rpcError(item.id, -32000, String(err.message || "RPC request failed").slice(0, 300));
   }
 }
@@ -739,6 +796,59 @@ app.post("/admin/snapshot", adminLimiter, requireAdmin, requireRecoveryReady, as
   }
 });
 
+/**
+ * Re-anchor Anvil's time manager after a verified state restore.
+ *
+ * This changes only Anvil's clock offset for blocks mined from this point
+ * forward. It must never rewrite the canonical head or touch persisted files.
+ * anvil_setTime uses a Unix timestamp in seconds.
+ */
+async function synchronizeAnvilClock() {
+  const chainId = Number.parseInt(await rpc("eth_chainId"), 16);
+  if (chainId !== 1) throw new Error(`ANVIL_CLOCK_CHAIN_ID_MISMATCH: expected 1, got ${chainId}`);
+
+  const beforeHex = await rpc("eth_blockNumber");
+  const before = await rpc("eth_getBlockByNumber", [beforeHex, false]);
+  if (!before?.hash || !before?.timestamp) {
+    throw new Error("ANVIL_CLOCK_HEAD_UNVERIFIABLE: refusing to adjust time without a canonical head");
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  const headTimestamp = Number(BigInt(before.timestamp));
+  const driftSeconds = now - headTimestamp;
+  const threshold = Math.max(60, Number(process.env.ANVIL_CLOCK_DRIFT_THRESHOLD_SECONDS || 60));
+
+  if (driftSeconds <= threshold) {
+    console.log("ANVIL_CLOCK_SYNC_SKIPPED:", JSON.stringify({
+      reason: driftSeconds < -threshold ? "node_clock_ahead_no_backward_adjustment" : "within_threshold",
+      systemTimestamp: now,
+      headTimestamp,
+      driftSeconds
+    }));
+    return { adjusted: false, driftSeconds };
+  }
+
+  const result = await rpc("anvil_setTime", [now]);
+  const afterHex = await rpc("eth_blockNumber");
+  const after = await rpc("eth_getBlockByNumber", [afterHex, false]);
+
+  if (afterHex !== beforeHex || String(after?.hash || "").toLowerCase() !== before.hash.toLowerCase()) {
+    throw new Error("ANVIL_CLOCK_SYNC_CHANGED_CANONICAL_HEAD: clock adjustment unexpectedly changed the existing head; writes must remain blocked");
+  }
+
+  const pending = await rpc("eth_getBlockByNumber", ["pending", false]);
+  const pendingTimestamp = pending?.timestamp ? Number(BigInt(pending.timestamp)) : null;
+  console.log("ANVIL_CLOCK_SYNC_APPLIED:", JSON.stringify({
+    systemTimestamp: now,
+    previousHeadTimestamp: headTimestamp,
+    driftSeconds,
+    anvilSetTimeResult: result,
+    canonicalHeadUnchanged: true,
+    pendingTimestamp
+  }));
+  return { adjusted: true, driftSeconds, pendingTimestamp };
+}
+
 let server;
 async function main() {
   // The service must stay reachable for diagnostics even when persisted state
@@ -777,6 +887,11 @@ async function main() {
     });
     diagnostics.restore = "ok";
     diagnostics.restoreSource = restored.source;
+    // Only adjust the future block clock after the restored state has passed
+    // the archive hash verification performed by restoreAnvilRpcState().
+    // Clock synchronization is temporarily disabled to isolate the transaction
+    // submission regression. Verified snapshot recovery remains enabled.
+    diagnostics.clockSync = "disabled_for_transaction_regression_isolation";
   } catch (err) {
     recoveryBlocked = true;
     recoveryError = String(err.message || err).slice(0, 500);
