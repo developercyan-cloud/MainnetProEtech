@@ -273,3 +273,24 @@ test("explicitly checkpoints state-only mutations at the exact archived head", a
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+test("registers an exact restored archive head as the verified checkpoint", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-archive-restored-checkpoint-"));
+  try {
+    const f = fixtureRpc();
+    const archive = new BlockArchive({ dataDir: dir, rpc: f.rpc });
+    await archive.pollOnce();
+    archive.markCheckpointVerified({ number: 16, hash: hash(16) });
+    const status = archive.getStatus();
+    assert.equal(status.lastCheckpointNumber, 16);
+    assert.equal(status.lastCheckpointHash, hash(16));
+    assert.equal(status.checkpointPending, false);
+    assert.throws(
+      () => archive.markCheckpointVerified({ number: 15, hash: hash(15) }),
+      /CHECKPOINT_VERIFICATION_ARCHIVE_MISMATCH/
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
