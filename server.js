@@ -369,6 +369,21 @@ async function handlePublicRpcItem(item) {
         result = archived?.handled ? archived.result : await rpc(item.method, params);
       }
     }
+    if (["eth_gasPrice", "eth_maxPriorityFeePerGas", "eth_feeHistory"].includes(item.method)) {
+      // Fee-quote diagnostics help compare what MetaMask receives with the
+      // base fee of the block it later submits against. These fields are public.
+      console.info("RPC_FEE_QUOTE_DIAGNOSTIC:", JSON.stringify({
+        method: item.method,
+        params: item.method === "eth_feeHistory" ? item.params : undefined,
+        result: item.method === "eth_feeHistory" ? {
+          oldestBlock: result?.oldestBlock,
+          baseFeePerGas: result?.baseFeePerGas,
+          gasUsedRatio: result?.gasUsedRatio,
+          reward: result?.reward
+        } : result,
+        timestamp: new Date().toISOString()
+      }));
+    }
     return item.id === undefined ? null : { jsonrpc: "2.0", id: item.id, result };
   } catch (err) {
     if (item.method === "eth_sendRawTransaction" || item.method === "eth_estimateGas") {
