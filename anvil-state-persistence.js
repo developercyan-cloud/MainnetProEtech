@@ -7,12 +7,21 @@ function readSnapshot(filePath, legacy = false) {
   if (!raw) return null;
   let parsed = null;
   let value = raw;
-  if (legacy) {
-    parsed = JSON.parse(raw);
+  // The RPC snapshot was historically stored as a raw anvil_dumpState hex
+  // string. A later deployment wrote a versioned JSON envelope to the same
+  // path. Accept both formats so rolling back application code cannot make a
+  // valid durable snapshot unreadable. The restored state is still accepted
+  // only after its canonical block hash matches the append-only archive.
+  if (legacy || raw.startsWith("{")) {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new Error("ANVIL_RPC_STATE_INVALID: snapshot JSON envelope is malformed");
+    }
     value = parsed?.state;
   }
   if (typeof value !== "string" || !/^0x[0-9a-f]+$/i.test(value)) {
-    throw new Error("ANVIL_RPC_STATE_INVALID: expected the hex string returned by anvil_dumpState");
+    throw new Error("ANVIL_RPC_STATE_INVALID: expected anvil_dumpState hex or a versioned snapshot envelope");
   }
   const blockNumber = typeof parsed?.blockNumber === "string" && /^0x[0-9a-f]+$/i.test(parsed.blockNumber)
     ? Number(BigInt(parsed.blockNumber))
