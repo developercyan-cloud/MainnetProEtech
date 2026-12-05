@@ -13,6 +13,7 @@ test("first startup follows the provider head without a pinned fork block", () =
   assert.equal(args.includes("--fork-block-number"), false);
   assert.equal(args[args.indexOf("--chain-id") + 1], "1");
   assert.equal(args[args.indexOf("--hardfork") + 1], "prague");
+  assert.equal(args.includes("--no-request-size-limit"), true);
 });
 
 test("restart pins Anvil to the archived original fork block", () => {
