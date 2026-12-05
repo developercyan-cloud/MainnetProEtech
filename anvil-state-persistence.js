@@ -132,6 +132,12 @@ export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, arch
   const failures = [];
   for (const candidate of candidates) {
     try {
+      const snapshotRequestBytes = Buffer.byteLength(candidate.snapshot.state, "utf8");
+      console.log("ANVIL_SNAPSHOT_LOAD_ATTEMPT:", JSON.stringify({
+        source: candidate.source,
+        snapshotHexBytes: snapshotRequestBytes,
+        requestMethod: "anvil_loadState"
+      }));
       const loaded = await rpc("anvil_loadState", [candidate.snapshot.state]);
       if (loaded !== true) {
         throw new Error(
@@ -152,6 +158,7 @@ export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, arch
         catch { rpcData = String(err.rpcData); }
         details.push(`rpcData=${String(rpcData).slice(0, 400)}`);
       }
+      details.push(`snapshotHexBytes=${Buffer.byteLength(candidate.snapshot.state, "utf8")}`);
       failures.push(details.join(" | "));
     }
   }
