@@ -11,7 +11,8 @@ import { processRpcBatch, MAX_RPC_BATCH_ITEMS } from "./rpc-batch.js";
 import { persistAnvilRpcState, restoreAnvilRpcState } from "./anvil-state-persistence.js";
 import { buildAnvilArgs } from "./anvil-start.js";
 import { createRecoveryWriteGuard } from "./recovery-write-guard.js";
-import { auditArchiveForRecovery } from "./archive-recovery-audit.js";\nimport { createDurableMutationQueue } from "./durable-mutation-queue.js";
+import { auditArchiveForRecovery } from "./archive-recovery-audit.js";
+import { createDurableMutationQueue } from "./durable-mutation-queue.js";
 
 const PORT = Number(process.env.PORT || 3000);
 const ANVIL_HOST = process.env.ANVIL_HOST || "127.0.0.1";
