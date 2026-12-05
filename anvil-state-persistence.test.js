@@ -203,3 +203,42 @@ test("falls back to RPC snapshot when unversioned manual snapshot does not match
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+test("restores a versioned RPC snapshot envelope and verifies it against the archive", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rpc-state-"));
+  try {
+    const target = path.join(dir, "anvil-rpc-state.hex");
+    const archivedHash = "0x" + "c".repeat(64);
+    fs.writeFileSync(target, JSON.stringify({
+      version: 2,
+      state: "0xfeedbeef",
+      savedAt: new Date().toISOString(),
+      blockNumber: "0x63",
+      blockHash: archivedHash,
+      chainId: 1,
+      forkBaseline: 10
+    }));
+    const calls = [];
+    const archive = { baselineNumber: 10, lastArchivedNumber: 99, lastArchivedHash: archivedHash };
+    const rpc = async (method, params) => {
+      calls.push([method, params]);
+      if (method === "anvil_loadState") return true;
+      if (method === "eth_blockNumber") return "0x63";
+      if (method === "eth_getBlockByNumber") return { hash: archivedHash };
+      throw new Error("Unexpected RPC method " + method);
+    };
+    const result = await restoreAnvilRpcState({
+      filePath: target,
+      legacyFilePath: path.join(dir, "missing-manual.json"),
+      rpc,
+      archive
+    });
+    assert.equal(result.restored, true);
+    assert.equal(result.source, target);
+    assert.equal(calls[0][0], "anvil_loadState");
+    assert.equal(calls[0][1][0], "0xfeedbeef");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
