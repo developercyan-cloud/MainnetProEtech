@@ -7,11 +7,15 @@ import path from "node:path";
  * database or Anvil's live chain state.
  */
 export class BlockArchive {
-  constructor({ dataDir, rpc, pollMs = 1000 }) {
+  constructor({ dataDir, rpc, pollMs = 1000, onCheckpoint = null }) {
     this.file = path.join(dataDir, "anvil-block-archive.jsonl");
     this.metaFile = path.join(dataDir, "anvil-block-archive.meta.json");
     this.rpc = rpc;
     this.pollMs = pollMs;
+    this.onCheckpoint = typeof onCheckpoint === "function" ? onCheckpoint : null;
+    this.checkpointPending = false;
+    this.lastCheckpointNumber = null;
+    this.lastCheckpointHash = null;
     this.recordsByNumber = new Map();
     this.recordsByHash = new Map();
     this.transactions = new Map();
@@ -178,6 +182,13 @@ export class BlockArchive {
       await this.saveBlock(latest);
       this.saveMetadata();
       console.log(`BLOCK_ARCHIVE_BASELINE block=${latest} hash=${baselineBlock.hash} persisted=true`);
+      if (this.onCheckpoint) {
+        this.checkpointPending = true;
+        await this.onCheckpoint({ number: latest, hash: baselineBlock.hash });
+        this.lastCheckpointNumber = latest;
+        this.lastCheckpointHash = baselineBlock.hash;
+        this.checkpointPending = false;
+      }
       return;
     }
     const cursor = this.lastArchivedNumber ?? this.baselineNumber;
@@ -195,12 +206,37 @@ export class BlockArchive {
     if (latest < cursor) {
       throw new Error(`ACTIVE_CHAIN_BEHIND_ARCHIVE active=${latest} archived=${cursor}; refusing to overwrite archived history`);
     }
-    if (latest <= cursor) return;
-    for (let number = cursor + 1; number <= latest; number++) {
-      await this.saveBlock(number);
-      console.log(`BLOCK_ARCHIVED number=${number} hash=${this.recordsByNumber.get(number).block.hash}`);
+    if (latest > cursor) {
+      for (let number = cursor + 1; number <= latest; number++) {
+        await this.saveBlock(number);
+        console.log(`BLOCK_ARCHIVED number=${number} hash=${this.recordsByNumber.get(number).block.hash}`);
+      }
+      this.checkpointPending = Boolean(this.onCheckpoint);
     }
     this.lastError = null;
+    if (this.onCheckpoint && this.checkpointPending && this.lastArchivedNumber !== null) {
+      await this.onCheckpoint({ number: this.lastArchivedNumber, hash: this.lastArchivedHash });
+      this.lastCheckpointNumber = this.lastArchivedNumber;
+      this.lastCheckpointHash = this.lastArchivedHash;
+      this.checkpointPending = false;
+    }
+  }
+
+  async checkpointCurrentHead() {
+    if (!this.onCheckpoint) throw new Error("CHECKPOINT_CALLBACK_UNAVAILABLE");
+    const latestHex = await this.rpc("eth_blockNumber");
+    const latestNumber = Number(BigInt(latestHex));
+    const latestBlock = await this.rpc("eth_getBlockByNumber", [latestHex, false]);
+    if (!latestBlock?.hash || latestNumber !== this.lastArchivedNumber ||
+        latestBlock.hash.toLowerCase() !== String(this.lastArchivedHash || "").toLowerCase()) {
+      throw new Error("CHECKPOINT_ARCHIVE_HEAD_MISMATCH: refusing to snapshot an unarchived or divergent state");
+    }
+    this.checkpointPending = true;
+    await this.onCheckpoint({ number: latestNumber, hash: latestBlock.hash });
+    this.lastCheckpointNumber = latestNumber;
+    this.lastCheckpointHash = latestBlock.hash;
+    this.checkpointPending = false;
+    return { number: latestNumber, hash: latestBlock.hash };
   }
 
   start() {
@@ -346,6 +382,19 @@ export class BlockArchive {
     }
   }
 
+  markCheckpointVerified({ number, hash }) {
+    if (!Number.isSafeInteger(number) || !/^0x[0-9a-f]{64}$/i.test(hash || "")) {
+      throw new Error("CHECKPOINT_VERIFICATION_METADATA_INVALID");
+    }
+    if (this.lastArchivedNumber !== number ||
+        String(this.lastArchivedHash || "").toLowerCase() !== hash.toLowerCase()) {
+      throw new Error("CHECKPOINT_VERIFICATION_ARCHIVE_MISMATCH");
+    }
+    this.lastCheckpointNumber = number;
+    this.lastCheckpointHash = hash.toLowerCase();
+    this.checkpointPending = false;
+  }
+
   getStatus() {
     return {
       file: this.file,
@@ -354,7 +403,10 @@ export class BlockArchive {
       lastArchivedNumber: this.lastArchivedNumber,
       lastArchivedHash: this.lastArchivedHash,
       baselineNumber: this.baselineNumber,
-      lastError: this.lastError
+      lastError: this.lastError,
+      checkpointPending: this.checkpointPending,
+      lastCheckpointNumber: this.lastCheckpointNumber,
+      lastCheckpointHash: this.lastCheckpointHash
     };
   }
 }
