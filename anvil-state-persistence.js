@@ -132,13 +132,34 @@ export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, arch
   const failures = [];
   for (const candidate of candidates) {
     try {
-      await rpc("anvil_loadState", [candidate.snapshot.state]);
+      const snapshotRequestBytes = Buffer.byteLength(candidate.snapshot.state, "utf8");
+      console.log("ANVIL_SNAPSHOT_LOAD_ATTEMPT:", JSON.stringify({
+        source: candidate.source,
+        snapshotHexBytes: snapshotRequestBytes,
+        requestMethod: "anvil_loadState"
+      }));
+      const loaded = await rpc("anvil_loadState", [candidate.snapshot.state]);
+      if (loaded !== true) {
+        throw new Error(
+          `ANVIL_LOAD_STATE_NOT_CONFIRMED: source=${candidate.source} result=${JSON.stringify(loaded)}`
+        );
+      }
       const verified = await verifyLoadedSnapshot({
         rpc, archive: hasArchive ? archive : null, source: candidate.source
       });
       return { restored: true, source: candidate.source, ...verified };
     } catch (err) {
-      failures.push(String(err?.message || err));
+      const details = [];
+      details.push(String(err?.message || err));
+      if (Number.isInteger(err?.rpcCode)) details.push(`rpcCode=${err.rpcCode}`);
+      if (err?.rpcData !== undefined) {
+        let rpcData;
+        try { rpcData = JSON.stringify(err.rpcData); }
+        catch { rpcData = String(err.rpcData); }
+        details.push(`rpcData=${String(rpcData).slice(0, 400)}`);
+      }
+      details.push(`snapshotHexBytes=${Buffer.byteLength(candidate.snapshot.state, "utf8")}`);
+      failures.push(details.join(" | "));
     }
   }
 

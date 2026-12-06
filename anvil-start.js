@@ -48,6 +48,10 @@ export function buildAnvilArgs({
     "--retries", String(forkRetries),
     "--fork-retry-backoff", String(forkRetryBackoffMs),
     "--preserve-historical-states",
+    // Snapshots are serialized as one large hex JSON-RPC parameter. Anvil's
+    // default 2 MiB request cap can reject anvil_loadState before decoding it.
+    // Anvil is bound to loopback; the public gateway applies its own limits.
+    "--no-request-size-limit",
     "--silent"
   ];
 
