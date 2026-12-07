@@ -823,7 +823,7 @@ app.post("/admin/snapshot", adminLimiter, requireAdmin, requireRecoveryReady, as
  */
 async function synchronizeAnvilClock() {
   const chainId = Number.parseInt(await rpc("eth_chainId"), 16);
-  if (chainId !== 1) throw new Error(`ANVIL_CLOCK_CHAIN_ID_MISMATCH: expected 1, got ${chainId}`);
+  if (chainId !== CHAIN_ID) throw new Error(`ANVIL_CLOCK_CHAIN_ID_MISMATCH: expected ${CHAIN_ID}, got ${chainId}`);
 
   const beforeHex = await rpc("eth_blockNumber");
   const before = await rpc("eth_getBlockByNumber", [beforeHex, false]);
