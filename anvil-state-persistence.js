@@ -51,7 +51,7 @@ export async function persistAnvilRpcState(filePath, state) {
   await atomicWrite(filePath, state);
 }
 
-async function verifyLoadedSnapshot({ rpc, archive, source, snapshot }) {
+export async function verifyLoadedSnapshot({ rpc, archive, source, snapshot }) {
   const activeHex = await rpc("eth_blockNumber");
   const activeNumber = Number(BigInt(activeHex));
   const activeBlock = await rpc("eth_getBlockByNumber", [activeHex, false]);
