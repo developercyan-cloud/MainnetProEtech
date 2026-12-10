@@ -97,7 +97,7 @@ test("selects a legacy snapshot proven to match the archive over an unversioned 
   }
 });
 
-test("fails closed and reports parent relationship when snapshot is behind archive", async () => {
+test("recognizes the archived parent relationship but keeps writes blocked when snapshot is behind archive", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rpc-state-"));
   try {
     const target = path.join(dir, "state.hex");
@@ -120,7 +120,7 @@ test("fails closed and reports parent relationship when snapshot is behind archi
     };
     await assert.rejects(
       () => restoreAnvilRpcState({ filePath: target, rpc, archive }),
-      /ANVIL_RESTORE_ANCESTRY_UNVERIFIED/
+      /ANVIL_SNAPSHOT_NOT_WRITE_SAFE.*SNAPSHOT_BEHIND_ARCHIVE_STATE_MUTATION_COVERAGE_UNKNOWN/
     );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
