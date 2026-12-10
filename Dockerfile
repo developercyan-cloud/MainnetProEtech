@@ -19,6 +19,7 @@ COPY anvil-state-persistence.js ./anvil-state-persistence.js
 COPY anvil-start.js ./anvil-start.js
 COPY rpc-batch.js ./rpc-batch.js
 COPY recovery-write-guard.js ./recovery-write-guard.js
+COPY write-gate.js ./write-gate.js
 COPY archive-recovery-audit.js ./archive-recovery-audit.js
 COPY README.md ./README.md
 
