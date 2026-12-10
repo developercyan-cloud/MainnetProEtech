@@ -55,7 +55,9 @@ export function createWriteGate() {
           release();
         };
         res.once("finish", finish);
-        res.once("close", finish);
+        // A client may disconnect while the handler is still mutating Anvil.
+        // Do not release its lease on an aborted response; fail closed instead.
+        res.once("close", () => { if (res.writableFinished) finish(); });
         next();
       } catch (error) {
         if (release) release();
