@@ -1118,8 +1118,20 @@ async function main() {
     });
     diagnostics.restore = "ok";
     diagnostics.restoreSource = restored.source;
-    await synchronizeAnvilClock();
-    diagnostics.clockSync = "ok";
+    diagnostics.chainAncestry = restored.chainAncestry || "tip_match";
+    diagnostics.stateCompleteness = restored.stateCompleteness || "not_proven";
+    diagnostics.recoverySafe = restored.recoverySafe === true;
+    if (restored.recoverySafe !== true) {
+      recoveryBlocked = true;
+      recoveryError = restored.recoveryReason ||
+        "ANVIL_RECOVERY_STATE_COMPLETENESS_UNPROVEN: snapshot/archive alignment does not prove complete EVM state";
+      diagnostics.restore = "blocked";
+      diagnostics.restoreError = recoveryError;
+      console.error("ANVIL_RECOVERY_BLOCKED:", recoveryError);
+    } else {
+      await synchronizeAnvilClock();
+      diagnostics.clockSync = "ok";
+    }
   } catch (err) {
     recoveryBlocked = true;
     recoveryError = String(err.message || err).slice(0, 500);
