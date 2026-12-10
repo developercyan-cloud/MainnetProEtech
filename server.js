@@ -44,6 +44,20 @@ fs.closeSync(auditFd);
 try { fs.chmodSync(TRANSFER_LOG_FILE, 0o600); }
 catch (err) { console.error("TRANSFER_AUDIT_PERMISSION_WARNING:", err.message); }
 const transferRecords = new Map();
+const IMPERSONATION_AUDIT_FILE = path.join(DATA_DIR, "impersonation-audit.jsonl");
+const IMPERSONATION_MAX_TTL_SECONDS = 900;
+const IMPERSONATION_MAX_ACTIVE = 10;
+const impersonationSessions = new Map();
+const impersonationAuditFd = fs.openSync(IMPERSONATION_AUDIT_FILE, "a", 0o600);
+fs.closeSync(impersonationAuditFd);
+try { fs.chmodSync(IMPERSONATION_AUDIT_FILE, 0o600); }
+catch (err) { console.error("IMPERSONATION_AUDIT_PERMISSION_WARNING:", err.message); }
+
+function appendImpersonationAudit(record) {
+  const saved = { ...record, timestamp: new Date().toISOString() };
+  fs.appendFileSync(IMPERSONATION_AUDIT_FILE, JSON.stringify(saved) + "\\n", { mode: 0o600 });
+}
+
 
 function loadTransferAudit() {
   if (!fs.existsSync(TRANSFER_LOG_FILE)) return;
@@ -351,6 +365,106 @@ function requireAdmin(req, res, next) {
   }
   next();
 }
+
+function normalizeImpersonationAddress(value) {
+  if (!isAddress(value)) throw httpError(400, "INVALID_ADDRESS", "address must be a valid Ethereum address.");
+  return value.toLowerCase();
+}
+
+async function stopImpersonation(address, reason = "manual") {
+  const key = address.toLowerCase();
+  const session = impersonationSessions.get(key);
+  if (!session) return { stopped: false, reason: "not_active" };
+  if (session.timer) clearTimeout(session.timer);
+  await rpc("anvil_stopImpersonatingAccount", [session.address]);
+  impersonationSessions.delete(key);
+  appendImpersonationAudit({
+    action: "stopped", address: session.address, startedAt: session.startedAt,
+    expiresAt: session.expiresAt, reason
+  });
+  return { stopped: true, address: session.address, reason };
+}
+
+async function expireImpersonation(address) {
+  try {
+    await stopImpersonation(address, "ttl_expired");
+  } catch (err) {
+    const session = impersonationSessions.get(address.toLowerCase());
+    if (session) {
+      session.timer = null;
+      session.cleanupError = String(err.message || err).slice(0, 300);
+    }
+    console.error("IMPERSONATION_AUTO_STOP_FAILED:", { address, message: err.message });
+    appendImpersonationAudit({
+      action: "auto_stop_failed", address, error: String(err.message || err).slice(0, 300)
+    });
+  }
+}
+
+app.post("/admin/impersonate/start", adminLimiter, requireAdmin, requireRecoveryReady, async (req, res) => {
+  try {
+    const address = normalizeImpersonationAddress(req.body?.address);
+    const ttlSeconds = req.body?.ttlSeconds === undefined ? 300 : Number(req.body.ttlSeconds);
+    if (!Number.isInteger(ttlSeconds) || ttlSeconds < 30 || ttlSeconds > IMPERSONATION_MAX_TTL_SECONDS) {
+      return res.status(400).json({
+        error: { code: "INVALID_TTL", message: "ttlSeconds must be an integer between 30 and 900." }
+      });
+    }
+    const key = address.toLowerCase();
+    const existing = impersonationSessions.get(key);
+    if (existing) {
+      return res.status(409).json({
+        error: { code: "ALREADY_IMPERSONATING", message: "This account already has an active impersonation session." },
+        address, expiresAt: existing.expiresAt
+      });
+    }
+    if (impersonationSessions.size >= IMPERSONATION_MAX_ACTIVE) {
+      return res.status(429).json({
+        error: { code: "IMPERSONATION_LIMIT", message: "Maximum number of active impersonation sessions reached." }
+      });
+    }
+
+    const activated = await rpc("anvil_impersonateAccount", [address]);
+    if (activated !== true) {
+      return res.status(502).json({ error: { code: "IMPERSONATION_NOT_CONFIRMED", message: "Anvil did not confirm account impersonation." } });
+    }
+    const startedAt = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
+    const timer = setTimeout(() => { void expireImpersonation(address); }, ttlSeconds * 1000);
+    timer.unref?.();
+    impersonationSessions.set(key, { address, startedAt, expiresAt, timer, cleanupError: null });
+    appendImpersonationAudit({ action: "started", address, startedAt, expiresAt, ttlSeconds });
+    return res.status(200).json({
+      ok: true, active: true, address, chainId: CHAIN_ID, startedAt, expiresAt, ttlSeconds,
+      warning: "Impersonation is restricted to this isolated Anvil fork. It does not reveal or create a private key."
+    });
+  } catch (err) {
+    const status = Number.isInteger(err.httpStatus) ? err.httpStatus : 500;
+    return res.status(status).json({ error: { code: err.code || "IMPERSONATION_START_FAILED", message: String(err.message || "Could not start impersonation").slice(0, 300) } });
+  }
+});
+
+app.post("/admin/impersonate/stop", adminLimiter, requireAdmin, async (req, res) => {
+  try {
+    const address = normalizeImpersonationAddress(req.body?.address);
+    const result = await stopImpersonation(address, "manual");
+    return res.json({ ok: true, ...result });
+  } catch (err) {
+    return res.status(500).json({ error: { code: "IMPERSONATION_STOP_FAILED", message: String(err.message || "Could not stop impersonation").slice(0, 300) } });
+  }
+});
+
+app.get("/admin/impersonate/status", adminLimiter, requireAdmin, (_req, res) => {
+  const active = [...impersonationSessions.values()].map(session => ({
+    address: session.address, startedAt: session.startedAt,
+    expiresAt: session.expiresAt, cleanupError: session.cleanupError
+  }));
+  return res.json({
+    ok: true, chainId: CHAIN_ID, activeCount: active.length,
+    maxActive: IMPERSONATION_MAX_ACTIVE, maxTtlSeconds: IMPERSONATION_MAX_TTL_SECONDS,
+    active
+  });
+});
 
 app.get("/admin/recovery-audit", adminLimiter, requireAdmin, async (_req, res) => {
   try {
