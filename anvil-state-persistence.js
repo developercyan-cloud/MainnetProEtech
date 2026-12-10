@@ -184,7 +184,17 @@ export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, arch
         rpc, archive: hasArchive ? archive : null, source: candidate.source,
         snapshot: candidate.snapshot
       });
-      return { restored: true, source: candidate.source, ...verified };
+      if (verified.recoverySafe === true || !hasArchive) {
+        return { restored: true, source: candidate.source, ...verified };
+      }
+      failures.push(
+        `ANVIL_SNAPSHOT_NOT_WRITE_SAFE: source=${candidate.source} ` +
+        `active=${verified.activeNumber} archiveTip=${verified.archivedNumber} ` +
+        `chainAncestry=${verified.chainAncestry || "unverified"} ` +
+        `stateCompleteness=${verified.stateCompleteness || "unknown"} ` +
+        `reason=${verified.recoveryReason || "not_proven"} ` +
+        `snapshotHexBytes=${snapshotRequestBytes}`
+      );
     } catch (err) {
       const details = [];
       details.push(String(err?.message || err));
