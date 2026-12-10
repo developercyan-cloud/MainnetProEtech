@@ -208,7 +208,7 @@ app.get("/", (_req, res) => res.json({
   network: "isolated-ethereum-mainnet-fork",
   usdt: USDT,
   warning: "TEST NETWORK ONLY. Fork balances are not real or transferable USDT.",
-  endpoints: { rpc: "/rpc", health: "/health", admin: "/admin/fund-usdt", transfer: "/admin/transfer-usdt", transferStatus: "/admin/transfer-status", impersonateStart: "/admin/impersonate/start", impersonateStop: "/admin/impersonate/stop", impersonateStatus: "/admin/impersonate/status" }
+  endpoints: { rpc: "/rpc", health: "/health", admin: "/admin/fund-usdt", transfer: "/admin/transfer-usdt", transferStatus: "/admin/transfer-status", impersonateStart: "/admin/impersonate/start", impersonateStop: "/admin/impersonate/stop", impersonateStatus: "/admin/impersonate/status", impersonateSend: "/admin/impersonate/send-transaction" }
 }));
 
 app.get("/health", async (_req, res) => {
@@ -464,6 +464,57 @@ app.get("/admin/impersonate/status", adminLimiter, requireAdmin, (_req, res) => 
     maxActive: IMPERSONATION_MAX_ACTIVE, maxTtlSeconds: IMPERSONATION_MAX_TTL_SECONDS,
     active
   });
+});
+
+app.post("/admin/impersonate/send-transaction", adminLimiter, requireAdmin, requireRecoveryReady, async (req, res) => {
+  try {
+    const from = normalizeImpersonationAddress(req.body?.from);
+    const to = normalizeImpersonationAddress(req.body?.to);
+    if (!impersonationSessions.has(from)) {
+      return res.status(409).json({ error: { code: "ACCOUNT_NOT_IMPERSONATED", message: "Start an impersonation session for from before sending a transaction." } });
+    }
+    const valueInput = req.body?.value === undefined ? "0" : String(req.body.value);
+    if (!/^(0x[0-9a-fA-F]+|0|[1-9][0-9]*)$/.test(valueInput)) {
+      return res.status(400).json({ error: { code: "INVALID_VALUE", message: "value must be a non-negative decimal wei string or hex quantity." } });
+    }
+    const value = BigInt(valueInput);
+    const data = req.body?.data === undefined ? "0x" : String(req.body.data);
+    if (!/^0x(?:[0-9a-fA-F]{2})*$/.test(data)) {
+      return res.status(400).json({ error: { code: "INVALID_DATA", message: "data must be 0x-prefixed even-length hex." } });
+    }
+    const tx = { from, to, value: toBeHex(value), data };
+    if (req.body?.gas !== undefined) {
+      const gas = BigInt(String(req.body.gas));
+      if (gas <= 0n || gas > 30000000n) {
+        return res.status(400).json({ error: { code: "INVALID_GAS", message: "gas must be between 1 and 30000000." } });
+      }
+      tx.gas = toBeHex(gas);
+    }
+    const txHash = await rpc("eth_sendTransaction", [tx]);
+    if (typeof txHash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
+      return res.status(502).json({ error: { code: "INVALID_TX_HASH", message: "Anvil did not return a valid transaction hash." } });
+    }
+    let receipt = null;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      receipt = await rpc("eth_getTransactionReceipt", [txHash]);
+      if (receipt) break;
+      await sleep(250);
+    }
+    appendImpersonationAudit({
+      action: "transaction_submitted", from, to, valueWei: value.toString(),
+      txHash, blockNumber: receipt?.blockNumber || null,
+      receiptStatus: receipt?.status || null
+    });
+    return res.status(receipt ? (String(receipt.status).toLowerCase() === "0x1" ? 200 : 422) : 202).json({
+      ok: Boolean(receipt && String(receipt.status).toLowerCase() === "0x1"),
+      status: receipt ? (String(receipt.status).toLowerCase() === "0x1" ? "confirmed" : "reverted") : "pending",
+      chainId: CHAIN_ID, from, to, valueWei: value.toString(), txHash,
+      blockNumber: receipt?.blockNumber || null, receiptStatus: receipt?.status || null,
+      warning: "Transaction executed only on the isolated Anvil fork. It was not signed with the account's private key and is not an Ethereum Mainnet transaction."
+    });
+  } catch (err) {
+    return res.status(500).json({ error: { code: "IMPERSONATED_TRANSACTION_FAILED", message: String(err.message || "Transaction failed").slice(0, 300) } });
+  }
 });
 
 app.get("/admin/recovery-audit", adminLimiter, requireAdmin, async (_req, res) => {
