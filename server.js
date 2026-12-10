@@ -469,7 +469,9 @@ async function stopImpersonation(address, reason = "manual") {
 }
 
 async function expireImpersonation(address) {
+  let releaseWrite;
   try {
+    releaseWrite = await writeGate.acquireWrite();
     await stopImpersonation(address, "ttl_expired");
   } catch (err) {
     const session = impersonationSessions.get(address.toLowerCase());
@@ -485,6 +487,8 @@ async function expireImpersonation(address) {
     } catch (auditErr) {
       console.error("IMPERSONATION_AUDIT_WRITE_FAILED:", auditErr.message);
     }
+  } finally {
+    if (releaseWrite) releaseWrite();
   }
 }
 
@@ -1032,12 +1036,40 @@ function amountRawGuard(value) {
 
 app.post("/admin/snapshot", adminLimiter, requireAdmin, requireRecoveryReady, writeGate.exclusiveMiddleware(), async (_req, res) => {
   try {
+    console.info("ANVIL_CHECKPOINT_STARTED:", JSON.stringify({ reason: "admin_request", gate: writeGate.getStatus() }));
+    await blockArchive.pollOnce();
+    const beforeHex = await rpc("eth_blockNumber");
+    const beforeBlock = await rpc("eth_getBlockByNumber", [beforeHex, false]);
+    if (!beforeBlock?.hash) throw new Error("CHECKPOINT_HEAD_UNVERIFIABLE");
+    const archiveStatus = blockArchive.getStatus();
+    if (archiveStatus.lastArchivedNumber !== Number(BigInt(beforeHex)) ||
+        archiveStatus.lastArchivedHash?.toLowerCase() !== beforeBlock.hash.toLowerCase()) {
+      throw new Error("CHECKPOINT_ARCHIVE_HEAD_MISMATCH");
+    }
     const state = await rpc("anvil_dumpState", [true]);
+    const afterHex = await rpc("eth_blockNumber");
+    const afterBlock = await rpc("eth_getBlockByNumber", [afterHex, false]);
+    if (afterHex !== beforeHex || String(afterBlock?.hash || "").toLowerCase() !== beforeBlock.hash.toLowerCase()) {
+      throw new Error("CHECKPOINT_HEAD_CHANGED_DURING_DUMP");
+    }
+    await persistAnvilRpcState(RPC_STATE_FILE, state);
     const tmp = `${MANUAL_SNAPSHOT_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ state }, null, 2), { mode: 0o600 });
+    const fd = fs.openSync(tmp, "w", 0o600);
+    try {
+      fs.writeFileSync(fd, JSON.stringify({
+        state, savedAt: new Date().toISOString(), blockNumber: beforeHex, blockHash: beforeBlock.hash
+      }, null, 2) + "\n");
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
     fs.renameSync(tmp, MANUAL_SNAPSHOT_FILE);
-    res.json({ ok: true, snapshot: path.basename(MANUAL_SNAPSHOT_FILE) });
+    console.info("ANVIL_CHECKPOINT_COMPLETED:", JSON.stringify({
+      blockNumber: Number(BigInt(beforeHex)), blockHash: beforeBlock.hash,
+      snapshotHexBytes: Buffer.byteLength(state, "utf8"), archive: blockArchive.getStatus()
+    }));
+    res.json({ ok: true, snapshot: path.basename(MANUAL_SNAPSHOT_FILE),
+      blockNumber: Number(BigInt(beforeHex)), blockHash: beforeBlock.hash });
   } catch (err) {
+    console.error("ANVIL_CHECKPOINT_FAILED:", String(err.message || err));
     res.status(500).json({ error: String(err.message || "Snapshot failed") });
   }
 });
