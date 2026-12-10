@@ -51,7 +51,7 @@ export async function persistAnvilRpcState(filePath, state) {
   await atomicWrite(filePath, state);
 }
 
-async function verifyLoadedSnapshot({ rpc, archive, source }) {
+async function verifyLoadedSnapshot({ rpc, archive, source, snapshot }) {
   const activeHex = await rpc("eth_blockNumber");
   const activeNumber = Number(BigInt(activeHex));
   const activeBlock = await rpc("eth_getBlockByNumber", [activeHex, false]);
@@ -107,7 +107,19 @@ async function verifyLoadedSnapshot({ rpc, archive, source }) {
       `restored block does not match archived block ${archivedNumber}`
     );
   }
-  return { activeNumber, activeHash, archivedNumber, archivedHash: archivedBlock.hash.toLowerCase() };
+  const snapshotMetadataMatches = snapshot?.blockNumber === activeNumber &&
+    snapshot?.blockHash === activeHash;
+  const exactArchiveTip = activeNumber === archivedNumber &&
+    activeHash === String(archive.lastArchivedHash || "").toLowerCase();
+  const recoverySafe = exactArchiveTip && snapshotMetadataMatches;
+  return {
+    activeNumber, activeHash, archivedNumber, archivedHash: archivedBlock.hash.toLowerCase(),
+    chainAncestry: activeNumber === archivedNumber ? "tip_match" : "verified",
+    stateCompleteness: recoverySafe ? "verified_shutdown_snapshot" : "unknown",
+    recoverySafe,
+    recoveryReason: recoverySafe ? null :
+      "SNAPSHOT_NOT_PROVEN_AT_ARCHIVE_TIP_WITH_SHUTDOWN_METADATA"
+  };
 }
 
 /**
@@ -169,7 +181,8 @@ export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, arch
         );
       }
       const verified = await verifyLoadedSnapshot({
-        rpc, archive: hasArchive ? archive : null, source: candidate.source
+        rpc, archive: hasArchive ? archive : null, source: candidate.source,
+        snapshot: candidate.snapshot
       });
       return { restored: true, source: candidate.source, ...verified };
     } catch (err) {
