@@ -42,6 +42,16 @@ test("accepts an exact archive-tip snapshot only with matching shutdown metadata
   assert.equal(result.stateCompleteness, "verified_shutdown_snapshot");
 });
 
+test("does not authorize an exact-tip snapshot without shutdown metadata", async () => {
+  const archive = makeArchive();
+  const result = await verifyLoadedSnapshot({
+    rpc: rpcFor(102), archive, source: "rpc-state",
+    snapshot: { blockNumber: null, blockHash: null }
+  });
+  assert.equal(result.recoverySafe, false);
+  assert.equal(result.stateCompleteness, "unknown");
+});
+
 test("recognizes a multi-block ancestor but keeps recovery writes blocked", async () => {
   const archive = makeArchive();
   const result = await verifyLoadedSnapshot({
