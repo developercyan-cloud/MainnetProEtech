@@ -1116,12 +1116,16 @@ async function main() {
       rpc,
       archive: blockArchive
     });
+    const freshForkWithoutArchive = restored.restored === false &&
+      blockArchive.lastArchivedNumber === null;
+    const recoverySafe = restored.recoverySafe === true || freshForkWithoutArchive;
     diagnostics.restore = "ok";
     diagnostics.restoreSource = restored.source;
-    diagnostics.chainAncestry = restored.chainAncestry || "tip_match";
-    diagnostics.stateCompleteness = restored.stateCompleteness || "not_proven";
-    diagnostics.recoverySafe = restored.recoverySafe === true;
-    if (restored.recoverySafe !== true) {
+    diagnostics.chainAncestry = restored.chainAncestry || (freshForkWithoutArchive ? "new_fork" : "tip_match");
+    diagnostics.stateCompleteness = restored.stateCompleteness ||
+      (freshForkWithoutArchive ? "fresh_fork" : "not_proven");
+    diagnostics.recoverySafe = recoverySafe;
+    if (!recoverySafe) {
       recoveryBlocked = true;
       recoveryError = restored.recoveryReason ||
         "ANVIL_RECOVERY_STATE_COMPLETENESS_UNPROVEN: snapshot/archive alignment does not prove complete EVM state";
