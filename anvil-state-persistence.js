@@ -63,16 +63,40 @@ async function verifyLoadedSnapshot({ rpc, archive, source }) {
 
   const archivedNumber = archive.lastArchivedNumber;
   if (activeNumber < archivedNumber) {
-    const archivedRecord = archive.recordsByNumber?.get(archivedNumber);
-    const archivedParentHash = archivedRecord?.block?.parentHash?.toLowerCase() || null;
-    const relationship = activeHash && archivedParentHash && activeHash === archivedParentHash
-      ? "active_is_archived_parent"
-      : "active_not_archived_parent";
-    throw new Error(
-      `ANVIL_RESTORE_BEHIND_ARCHIVE: active=${activeNumber} archived=${archivedNumber} ` +
-      `activeHash=${activeHash || "unavailable"} archivedHash=${String(archive.lastArchivedHash || "unavailable").toLowerCase()} ` +
-      `archivedParentHash=${archivedParentHash || "unavailable"} relationship=${relationship} source=${source}`
-    );
+    const activeRecord = archive.recordsByNumber?.get(activeNumber);
+    const activeArchiveHash = activeRecord?.block?.hash?.toLowerCase() || null;
+    let ancestryVerified = Boolean(activeHash && activeArchiveHash && activeHash === activeArchiveHash);
+    let previousHash = activeArchiveHash;
+    if (ancestryVerified) {
+      for (let number = activeNumber + 1; number <= archivedNumber; number++) {
+        const record = archive.recordsByNumber?.get(number);
+        const block = record?.block;
+        const blockHash = String(block?.hash || "").toLowerCase();
+        const parentHash = String(block?.parentHash || "").toLowerCase();
+        if (!/^0x[0-9a-f]{64}$/.test(blockHash) ||
+            !/^0x[0-9a-f]{64}$/.test(parentHash) ||
+            parentHash !== previousHash) {
+          ancestryVerified = false;
+          break;
+        }
+        previousHash = blockHash;
+      }
+    }
+    if (!ancestryVerified || previousHash !== String(archive.lastArchivedHash || "").toLowerCase()) {
+      throw new Error(
+        `ANVIL_RESTORE_ANCESTRY_UNVERIFIED: active=${activeNumber} archived=${archivedNumber} ` +
+        `activeHash=${activeHash || "unavailable"} archiveHashAtActive=${activeArchiveHash || "missing"} ` +
+        `archivedHash=${String(archive.lastArchivedHash || "unavailable").toLowerCase()} source=${source}`
+      );
+    }
+    return {
+      activeNumber, activeHash, archivedNumber,
+      archivedHash: previousHash,
+      chainAncestry: "verified",
+      stateCompleteness: "unknown",
+      recoverySafe: false,
+      recoveryReason: "SNAPSHOT_BEHIND_ARCHIVE_STATE_MUTATION_COVERAGE_UNKNOWN"
+    };
   }
 
   const archivedBlock = await rpc("eth_getBlockByNumber", ["0x" + archivedNumber.toString(16), false]);
