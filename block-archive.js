@@ -22,6 +22,7 @@ export class BlockArchive {
     this.baselineHash = null;
     this.lastError = null;
     this.running = false;
+    this.paused = false;
     this.timer = null;
     this.pollInFlight = null;
     fs.mkdirSync(dataDir, { recursive: true });
@@ -203,26 +204,49 @@ export class BlockArchive {
     this.lastError = null;
   }
 
+  async tick() {
+    if (!this.running || this.paused) return;
+    try { await this.pollOnce(); }
+    catch (err) {
+      this.lastError = String(err.message || err);
+      console.error("BLOCK_ARCHIVE_ERROR:", this.lastError);
+    } finally {
+      if (this.running && !this.paused) this.timer = setTimeout(() => this.tick(), this.pollMs);
+    }
+  }
+
   start() {
     if (this.running) return;
     this.running = true;
-    const tick = async () => {
-      if (!this.running) return;
-      try { await this.pollOnce(); }
-      catch (err) {
-        this.lastError = String(err.message || err);
-        console.error("BLOCK_ARCHIVE_ERROR:", this.lastError);
-      } finally {
-        if (this.running) this.timer = setTimeout(tick, this.pollMs);
-      }
-    };
-    tick();
+    this.paused = false;
+    void this.tick();
   }
 
-  stop() {
-    this.running = false;
+  /**
+   * Stop scheduled polling and wait for an in-flight archive pass to finish.
+   * An explicit pollOnce() may still be used by the caller while paused.
+   */
+  async pause() {
+    this.paused = true;
     if (this.timer) clearTimeout(this.timer);
-    return this.pollInFlight || Promise.resolve();
+    this.timer = null;
+    if (this.pollInFlight) await this.pollInFlight;
+  }
+
+  resume() {
+    if (!this.running || !this.paused) return;
+    this.paused = false;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    void this.tick();
+  }
+
+  async stop() {
+    this.running = false;
+    this.paused = true;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    if (this.pollInFlight) await this.pollInFlight;
   }
 
   blockNumberFromTag(tag, fallback) {

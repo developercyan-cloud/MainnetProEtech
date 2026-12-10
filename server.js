@@ -11,6 +11,7 @@ import { processRpcBatch, MAX_RPC_BATCH_ITEMS } from "./rpc-batch.js";
 import { persistAnvilRpcState, restoreAnvilRpcState } from "./anvil-state-persistence.js";
 import { buildAnvilArgs } from "./anvil-start.js";
 import { createRecoveryWriteGuard } from "./recovery-write-guard.js";
+import { createWriteGate } from "./write-gate.js";
 import { auditArchiveForRecovery } from "./archive-recovery-audit.js";
 
 const PORT = Number(process.env.PORT || 3000);
@@ -100,6 +101,7 @@ let shuttingDown = false;
 let transferInProgress = false;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const requireRecoveryReady = createRecoveryWriteGuard(() => ({ blocked: recoveryBlocked, error: recoveryError }));
+const writeGate = createWriteGate();
 
 function startAnvil(forkBlockNumber = null) {
   const args = buildAnvilArgs({
@@ -274,7 +276,9 @@ async function handlePublicRpcItem(item) {
   }
   const isRawTransaction = item.method === "eth_sendRawTransaction";
   let rawTransactionDiagnostic = null;
+  let releaseWrite = null;
   try {
+    if (isRawTransaction) releaseWrite = await writeGate.acquireWrite();
     let result;
     if (isRawTransaction) {
       rawTransactionDiagnostic = {
@@ -430,6 +434,8 @@ async function handlePublicRpcItem(item) {
     const response = rpcError(item.id, code, String(err.message || "RPC request failed").slice(0, 300));
     if (err.rpcData !== undefined) response.error.data = err.rpcData;
     return response;
+  } finally {
+    if (releaseWrite) releaseWrite();
   }
 }
 
@@ -463,7 +469,9 @@ async function stopImpersonation(address, reason = "manual") {
 }
 
 async function expireImpersonation(address) {
+  let releaseWrite;
   try {
+    releaseWrite = await writeGate.acquireWrite();
     await stopImpersonation(address, "ttl_expired");
   } catch (err) {
     const session = impersonationSessions.get(address.toLowerCase());
@@ -479,10 +487,12 @@ async function expireImpersonation(address) {
     } catch (auditErr) {
       console.error("IMPERSONATION_AUDIT_WRITE_FAILED:", auditErr.message);
     }
+  } finally {
+    if (releaseWrite) releaseWrite();
   }
 }
 
-app.post("/admin/impersonate/start", adminLimiter, requireAdmin, requireRecoveryReady, async (req, res) => {
+app.post("/admin/impersonate/start", adminLimiter, requireAdmin, requireRecoveryReady, writeGate.middleware(), async (req, res) => {
   let address;
   let activated = false;
   try {
@@ -541,7 +551,7 @@ app.post("/admin/impersonate/start", adminLimiter, requireAdmin, requireRecovery
   }
 });
 
-app.post("/admin/impersonate/stop", adminLimiter, requireAdmin, async (req, res) => {
+app.post("/admin/impersonate/stop", adminLimiter, requireAdmin, requireRecoveryReady, writeGate.middleware(), async (req, res) => {
   try {
     const address = normalizeImpersonationAddress(req.body?.address);
     const result = await stopImpersonation(address, "manual");
@@ -565,7 +575,7 @@ app.get("/admin/impersonate/status", adminLimiter, requireAdmin, (_req, res) => 
   });
 });
 
-app.post("/admin/impersonate/send-transaction", adminLimiter, requireAdmin, requireRecoveryReady, async (req, res) => {
+app.post("/admin/impersonate/send-transaction", adminLimiter, requireAdmin, requireRecoveryReady, writeGate.middleware(), async (req, res) => {
   try {
     const from = normalizeImpersonationAddress(req.body?.from);
     const to = normalizeImpersonationAddress(req.body?.to);
@@ -692,7 +702,7 @@ async function tokenBalanceRaw(address) {
   return BigInt(await rpc("eth_call", [{ to: USDT, data }, "latest"]));
 }
 
-app.post("/admin/transfer-usdt", adminLimiter, requireAdmin, requireRecoveryReady, async (req, res) => {
+app.post("/admin/transfer-usdt", adminLimiter, requireAdmin, requireRecoveryReady, writeGate.middleware(), async (req, res) => {
   let impersonating = false;
   let from = "";
   let to = "";
@@ -962,7 +972,7 @@ app.get("/admin/transfer-status", adminLimiter, requireAdmin, (req, res) => {
   });
 });
 
-app.post("/admin/fund-usdt", adminLimiter, requireAdmin, requireRecoveryReady, async (req, res) => {
+app.post("/admin/fund-usdt", adminLimiter, requireAdmin, requireRecoveryReady, writeGate.middleware(), async (req, res) => {
   try {
     const { address, amount, gasEth = "5" } = req.body || {};
     if (!isAddress(address)) return res.status(400).json({ error: "Invalid Ethereum address" });
@@ -1024,15 +1034,57 @@ function amountRawGuard(value) {
   catch (e) { throw new Error(e.message); }
 }
 
-app.post("/admin/snapshot", adminLimiter, requireAdmin, requireRecoveryReady, async (_req, res) => {
+app.post("/admin/snapshot", adminLimiter, requireAdmin, requireRecoveryReady, writeGate.exclusiveMiddleware(), async (_req, res) => {
+  let archivePaused = false;
   try {
+    console.info("ANVIL_CHECKPOINT_STARTED:", JSON.stringify({ reason: "admin_request", gate: writeGate.getStatus() }));
+    // Freeze the archive poller as well as EVM writers. Otherwise its timer can
+    // overlap the head verification and produce a misleading checkpoint boundary.
+    await blockArchive.pause();
+    archivePaused = true;
+    await blockArchive.pollOnce();
+    const beforeHex = await rpc("eth_blockNumber");
+    const beforeBlock = await rpc("eth_getBlockByNumber", [beforeHex, false]);
+    if (!beforeBlock?.hash) throw new Error("CHECKPOINT_HEAD_UNVERIFIABLE");
+    const archiveStatus = blockArchive.getStatus();
+    if (archiveStatus.lastArchivedNumber !== Number(BigInt(beforeHex)) ||
+        archiveStatus.lastArchivedHash?.toLowerCase() !== beforeBlock.hash.toLowerCase()) {
+      throw new Error("CHECKPOINT_ARCHIVE_HEAD_MISMATCH");
+    }
     const state = await rpc("anvil_dumpState", [true]);
+    const afterHex = await rpc("eth_blockNumber");
+    const afterBlock = await rpc("eth_getBlockByNumber", [afterHex, false]);
+    if (afterHex !== beforeHex || String(afterBlock?.hash || "").toLowerCase() !== beforeBlock.hash.toLowerCase()) {
+      throw new Error("CHECKPOINT_HEAD_CHANGED_DURING_DUMP");
+    }
+    const finalArchiveStatus = blockArchive.getStatus();
+    if (finalArchiveStatus.lastArchivedNumber !== Number(BigInt(afterHex)) ||
+        finalArchiveStatus.lastArchivedHash?.toLowerCase() !== afterBlock.hash.toLowerCase()) {
+      throw new Error("CHECKPOINT_ARCHIVE_CHANGED_DURING_DUMP");
+    }
+    // Write both snapshots only after the EVM head and durable archive are
+    // proven identical under the exclusive writer lease and paused poller.
     const tmp = `${MANUAL_SNAPSHOT_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ state }, null, 2), { mode: 0o600 });
+    const fd = fs.openSync(tmp, "w", 0o600);
+    try {
+      fs.writeFileSync(fd, JSON.stringify({
+        state, savedAt: new Date().toISOString(), blockNumber: beforeHex, blockHash: beforeBlock.hash
+      }, null, 2) + "\n");
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
     fs.renameSync(tmp, MANUAL_SNAPSHOT_FILE);
-    res.json({ ok: true, snapshot: path.basename(MANUAL_SNAPSHOT_FILE) });
+    await persistAnvilRpcState(RPC_STATE_FILE, state);
+    console.info("ANVIL_CHECKPOINT_COMPLETED:", JSON.stringify({
+      blockNumber: Number(BigInt(beforeHex)), blockHash: beforeBlock.hash,
+      snapshotHexBytes: Buffer.byteLength(state, "utf8"), archive: blockArchive.getStatus()
+    }));
+    res.json({ ok: true, snapshot: path.basename(MANUAL_SNAPSHOT_FILE),
+      blockNumber: Number(BigInt(beforeHex)), blockHash: beforeBlock.hash });
   } catch (err) {
+    console.error("ANVIL_CHECKPOINT_FAILED:", String(err.message || err));
     res.status(500).json({ error: String(err.message || "Snapshot failed") });
+  } finally {
+    if (archivePaused) blockArchive.resume();
   }
 });
 
@@ -1116,10 +1168,26 @@ async function main() {
       rpc,
       archive: blockArchive
     });
+    const freshForkWithoutArchive = restored.restored === false &&
+      blockArchive.lastArchivedNumber === null;
+    const recoverySafe = restored.recoverySafe === true || freshForkWithoutArchive;
     diagnostics.restore = "ok";
     diagnostics.restoreSource = restored.source;
-    await synchronizeAnvilClock();
-    diagnostics.clockSync = "ok";
+    diagnostics.chainAncestry = restored.chainAncestry || (freshForkWithoutArchive ? "new_fork" : "tip_match");
+    diagnostics.stateCompleteness = restored.stateCompleteness ||
+      (freshForkWithoutArchive ? "fresh_fork" : "not_proven");
+    diagnostics.recoverySafe = recoverySafe;
+    if (!recoverySafe) {
+      recoveryBlocked = true;
+      recoveryError = restored.recoveryReason ||
+        "ANVIL_RECOVERY_STATE_COMPLETENESS_UNPROVEN: snapshot/archive alignment does not prove complete EVM state";
+      diagnostics.restore = "blocked";
+      diagnostics.restoreError = recoveryError;
+      console.error("ANVIL_RECOVERY_BLOCKED:", recoveryError);
+    } else {
+      await synchronizeAnvilClock();
+      diagnostics.clockSync = "ok";
+    }
   } catch (err) {
     recoveryBlocked = true;
     recoveryError = String(err.message || err).slice(0, 500);
@@ -1148,17 +1216,32 @@ async function main() {
 async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
+  const shutdownStartedAt = Date.now();
+  const phase = (name, details = {}) => console.log("ANVIL_SHUTDOWN_PHASE:", JSON.stringify({
+    phase: name, elapsedMs: Date.now() - shutdownStartedAt, ...details
+  }));
   console.log(`Received ${signal}; draining RPC, archiving the final head, and persisting Anvil state...`);
 
   if (server) {
-    await new Promise(resolve => server.close(resolve));
+    phase("http_drain_started");
+    const httpServer = server;
+    const closed = new Promise(resolve => httpServer.close(() => resolve()));
+    // Node may otherwise wait on idle keep-alive sockets before invoking close's callback.
+    // Closing idle sockets is safe; active requests are still allowed to finish.
+    httpServer.closeIdleConnections?.();
+    await closed;
     server = null;
+    phase("http_drain_completed");
   }
   if (blockArchive) {
+    phase("archive_stop_started", blockArchive.getStatus());
     await blockArchive.stop();
+    phase("archive_stop_completed", blockArchive.getStatus());
     if (!recoveryBlocked) {
-      try { await blockArchive.pollOnce(); }
-      catch (e) {
+      try {
+        await blockArchive.pollOnce();
+        phase("archive_final_flush_completed", blockArchive.getStatus());
+      } catch (e) {
         console.error("BLOCK_ARCHIVE_FINAL_FLUSH_FAILED:", e.message);
         process.exitCode = 1;
       }
@@ -1166,7 +1249,10 @@ async function shutdown(signal) {
   }
   try {
     if (recoveryBlocked) throw new Error("RECOVERY_BLOCKED: refusing to archive or persist an unreconciled Anvil state");
-    const [state, latestHex] = await Promise.all([rpc("anvil_dumpState", [true]), rpc("eth_blockNumber")]);
+    phase("snapshot_dump_started");
+    const state = await rpc("anvil_dumpState", [true]);
+    phase("snapshot_dump_completed", { snapshotHexBytes: Buffer.byteLength(state || "", "utf8") });
+    const latestHex = await rpc("eth_blockNumber");
     const latestBlock = await rpc("eth_getBlockByNumber", [latestHex, false]);
     if (!latestBlock?.hash) throw new Error("Cannot verify Anvil head before state persistence");
     if (blockArchive) {
@@ -1176,7 +1262,9 @@ async function shutdown(signal) {
         throw new Error("ARCHIVE_HEAD_MISMATCH: refusing to persist a state that does not match the durable archive");
       }
     }
+    phase("rpc_snapshot_write_started", { blockNumber: Number(BigInt(latestHex)) });
     await persistAnvilRpcState(RPC_STATE_FILE, state);
+    phase("rpc_snapshot_write_completed");
     const manualTmp = `${MANUAL_SNAPSHOT_FILE}.tmp`;
     const manualFd = fs.openSync(manualTmp, "w", 0o600);
     try {
@@ -1187,9 +1275,11 @@ async function shutdown(signal) {
       fs.fsyncSync(manualFd);
     } finally { fs.closeSync(manualFd); }
     fs.renameSync(manualTmp, MANUAL_SNAPSHOT_FILE);
+    phase("manual_snapshot_write_completed", { blockNumber: Number(BigInt(latestHex)) });
     console.log(`ANVIL_STATE_PERSISTED block=${Number(BigInt(latestHex))} hash=${latestBlock.hash} file=${RPC_STATE_FILE}`);
   } catch (e) {
     console.error("ANVIL_STATE_PERSIST_FAILED:", e.message);
+    phase("persistence_failed", { error: String(e.message || e).slice(0, 300) });
     process.exitCode = 1;
   }
   if (anvil && !anvil.killed) {
