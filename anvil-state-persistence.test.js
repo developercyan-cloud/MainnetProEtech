@@ -34,9 +34,16 @@ test("restores legacy manual snapshot and verifies exact archived block hash", a
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rpc-state-"));
   try {
     const legacy = path.join(dir, "manual-anvil-dump.json");
-    fs.writeFileSync(legacy, JSON.stringify({ state: "0xaabbcc", savedAt: new Date().toISOString() }));
+    const archivedHash = "0x" + "a".repeat(64);
+    fs.writeFileSync(legacy, JSON.stringify({
+      state: "0xaabbcc", savedAt: new Date().toISOString(),
+      blockNumber: "0x63", blockHash: archivedHash
+    }));
     const calls = [];
-    const archive = { lastArchivedNumber: 99, lastArchivedHash: "0x" + "a".repeat(64) };
+    const archive = {
+      lastArchivedNumber: 99, lastArchivedHash: archivedHash,
+      recordsByNumber: new Map([[99, { block: { hash: archivedHash } }]])
+    };
     const rpc = async (method, params) => {
       calls.push([method, params]);
       if (method === "anvil_loadState") return true;
@@ -100,7 +107,10 @@ test("fails closed and reports parent relationship when snapshot is behind archi
     const archive = {
       lastArchivedNumber: 100,
       lastArchivedHash: archivedHash,
-      recordsByNumber: new Map([[100, { block: { parentHash: activeHash } }]])
+      recordsByNumber: new Map([
+        [99, { block: { hash: activeHash } }],
+        [100, { block: { hash: archivedHash, parentHash: activeHash } }]
+      ])
     };
     const rpc = async method => {
       if (method === "anvil_loadState") return true;
@@ -110,7 +120,7 @@ test("fails closed and reports parent relationship when snapshot is behind archi
     };
     await assert.rejects(
       () => restoreAnvilRpcState({ filePath: target, rpc, archive }),
-      /active_is_archived_parent/
+      /ANVIL_RESTORE_ANCESTRY_UNVERIFIED/
     );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -136,7 +146,7 @@ test("fails closed when restored state diverges from the archive", async () => {
 });
 
 
-test("probes an unversioned manual snapshot and accepts it only when its restored hash matches archive tip", async () => {
+test("does not authorize an unversioned manual snapshot even when its restored hash matches archive tip", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rpc-state-"));
   try {
     const rpcFile = path.join(dir, "state.hex");
@@ -162,12 +172,13 @@ test("probes an unversioned manual snapshot and accepts it only when its restore
       }
       throw new Error("Unexpected RPC method " + method);
     };
-    const result = await restoreAnvilRpcState({ filePath: rpcFile, legacyFilePath: legacyFile, rpc, archive });
-    assert.equal(result.restored, true);
-    assert.equal(result.source, legacyFile);
-    assert.equal(result.archivedHash, archivedHash);
+    await assert.rejects(
+      () => restoreAnvilRpcState({ filePath: rpcFile, legacyFilePath: legacyFile, rpc, archive }),
+      /ANVIL_RECOVERY_NO_VERIFIED_SNAPSHOT.*SNAPSHOT_NOT_PROVEN_AT_ARCHIVE_TIP_WITH_SHUTDOWN_METADATA/
+    );
     assert.equal(calls[0][1][0], "0x2222");
-    assert.equal(calls.some(([method, params]) => method === "anvil_loadState" && params[0] === "0x1111"), false);
+    assert.equal(calls.some(([method, params]) => method === "anvil_loadState" && params[0] === "0x1111"), true);
+    assert.equal(loadedState, "0x1111");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -196,7 +207,7 @@ test("falls back to RPC snapshot when unversioned manual snapshot does not match
     };
     await assert.rejects(
       () => restoreAnvilRpcState({ filePath: rpcFile, legacyFilePath: legacyFile, rpc, archive }),
-      /ANVIL_RECOVERY_NO_VERIFIED_SNAPSHOT.*active_is_archived_parent/
+      /ANVIL_RECOVERY_NO_VERIFIED_SNAPSHOT.*ANVIL_RESTORE_ANCESTRY_UNVERIFIED/
     );
     assert.equal(loadedState, "0x1111");
   } finally {
