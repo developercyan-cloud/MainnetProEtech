@@ -1035,8 +1035,13 @@ function amountRawGuard(value) {
 }
 
 app.post("/admin/snapshot", adminLimiter, requireAdmin, requireRecoveryReady, writeGate.exclusiveMiddleware(), async (_req, res) => {
+  let archivePaused = false;
   try {
     console.info("ANVIL_CHECKPOINT_STARTED:", JSON.stringify({ reason: "admin_request", gate: writeGate.getStatus() }));
+    // Freeze the archive poller as well as EVM writers. Otherwise its timer can
+    // overlap the head verification and produce a misleading checkpoint boundary.
+    await blockArchive.pause();
+    archivePaused = true;
     await blockArchive.pollOnce();
     const beforeHex = await rpc("eth_blockNumber");
     const beforeBlock = await rpc("eth_getBlockByNumber", [beforeHex, false]);
@@ -1052,7 +1057,13 @@ app.post("/admin/snapshot", adminLimiter, requireAdmin, requireRecoveryReady, wr
     if (afterHex !== beforeHex || String(afterBlock?.hash || "").toLowerCase() !== beforeBlock.hash.toLowerCase()) {
       throw new Error("CHECKPOINT_HEAD_CHANGED_DURING_DUMP");
     }
-    await persistAnvilRpcState(RPC_STATE_FILE, state);
+    const finalArchiveStatus = blockArchive.getStatus();
+    if (finalArchiveStatus.lastArchivedNumber !== Number(BigInt(afterHex)) ||
+        finalArchiveStatus.lastArchivedHash?.toLowerCase() !== afterBlock.hash.toLowerCase()) {
+      throw new Error("CHECKPOINT_ARCHIVE_CHANGED_DURING_DUMP");
+    }
+    // Write both snapshots only after the EVM head and durable archive are
+    // proven identical under the exclusive writer lease and paused poller.
     const tmp = `${MANUAL_SNAPSHOT_FILE}.tmp`;
     const fd = fs.openSync(tmp, "w", 0o600);
     try {
@@ -1062,6 +1073,7 @@ app.post("/admin/snapshot", adminLimiter, requireAdmin, requireRecoveryReady, wr
       fs.fsyncSync(fd);
     } finally { fs.closeSync(fd); }
     fs.renameSync(tmp, MANUAL_SNAPSHOT_FILE);
+    await persistAnvilRpcState(RPC_STATE_FILE, state);
     console.info("ANVIL_CHECKPOINT_COMPLETED:", JSON.stringify({
       blockNumber: Number(BigInt(beforeHex)), blockHash: beforeBlock.hash,
       snapshotHexBytes: Buffer.byteLength(state, "utf8"), archive: blockArchive.getStatus()
@@ -1071,6 +1083,8 @@ app.post("/admin/snapshot", adminLimiter, requireAdmin, requireRecoveryReady, wr
   } catch (err) {
     console.error("ANVIL_CHECKPOINT_FAILED:", String(err.message || err));
     res.status(500).json({ error: String(err.message || "Snapshot failed") });
+  } finally {
+    if (archivePaused) blockArchive.resume();
   }
 });
 
