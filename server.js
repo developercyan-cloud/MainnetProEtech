@@ -55,7 +55,7 @@ catch (err) { console.error("IMPERSONATION_AUDIT_PERMISSION_WARNING:", err.messa
 
 function appendImpersonationAudit(record) {
   const saved = { ...record, timestamp: new Date().toISOString() };
-  fs.appendFileSync(IMPERSONATION_AUDIT_FILE, JSON.stringify(saved) + "\\n", { mode: 0o600 });
+  fs.appendFileSync(IMPERSONATION_AUDIT_FILE, JSON.stringify(saved) + "\n", { mode: 0o600 });
 }
 
 
