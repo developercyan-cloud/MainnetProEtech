@@ -11,6 +11,7 @@ import { processRpcBatch, MAX_RPC_BATCH_ITEMS } from "./rpc-batch.js";
 import { persistAnvilRpcState, restoreAnvilRpcState } from "./anvil-state-persistence.js";
 import { buildAnvilArgs } from "./anvil-start.js";
 import { createRecoveryWriteGuard } from "./recovery-write-guard.js";
+import { createWriteGate } from "./write-gate.js";
 import { auditArchiveForRecovery } from "./archive-recovery-audit.js";
 
 const PORT = Number(process.env.PORT || 3000);
@@ -100,6 +101,7 @@ let shuttingDown = false;
 let transferInProgress = false;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const requireRecoveryReady = createRecoveryWriteGuard(() => ({ blocked: recoveryBlocked, error: recoveryError }));
+const writeGate = createWriteGate();
 
 function startAnvil(forkBlockNumber = null) {
   const args = buildAnvilArgs({
@@ -274,7 +276,9 @@ async function handlePublicRpcItem(item) {
   }
   const isRawTransaction = item.method === "eth_sendRawTransaction";
   let rawTransactionDiagnostic = null;
+  let releaseWrite = null;
   try {
+    if (isRawTransaction) releaseWrite = await writeGate.acquireWrite();
     let result;
     if (isRawTransaction) {
       rawTransactionDiagnostic = {
@@ -430,6 +434,8 @@ async function handlePublicRpcItem(item) {
     const response = rpcError(item.id, code, String(err.message || "RPC request failed").slice(0, 300));
     if (err.rpcData !== undefined) response.error.data = err.rpcData;
     return response;
+  } finally {
+    if (releaseWrite) releaseWrite();
   }
 }
 
@@ -482,7 +488,7 @@ async function expireImpersonation(address) {
   }
 }
 
-app.post("/admin/impersonate/start", adminLimiter, requireAdmin, requireRecoveryReady, async (req, res) => {
+app.post("/admin/impersonate/start", adminLimiter, requireAdmin, requireRecoveryReady, writeGate.middleware(), async (req, res) => {
   let address;
   let activated = false;
   try {
@@ -541,7 +547,7 @@ app.post("/admin/impersonate/start", adminLimiter, requireAdmin, requireRecovery
   }
 });
 
-app.post("/admin/impersonate/stop", adminLimiter, requireAdmin, async (req, res) => {
+app.post("/admin/impersonate/stop", adminLimiter, requireAdmin, requireRecoveryReady, writeGate.middleware(), async (req, res) => {
   try {
     const address = normalizeImpersonationAddress(req.body?.address);
     const result = await stopImpersonation(address, "manual");
@@ -565,7 +571,7 @@ app.get("/admin/impersonate/status", adminLimiter, requireAdmin, (_req, res) => 
   });
 });
 
-app.post("/admin/impersonate/send-transaction", adminLimiter, requireAdmin, requireRecoveryReady, async (req, res) => {
+app.post("/admin/impersonate/send-transaction", adminLimiter, requireAdmin, requireRecoveryReady, writeGate.middleware(), async (req, res) => {
   try {
     const from = normalizeImpersonationAddress(req.body?.from);
     const to = normalizeImpersonationAddress(req.body?.to);
@@ -692,7 +698,7 @@ async function tokenBalanceRaw(address) {
   return BigInt(await rpc("eth_call", [{ to: USDT, data }, "latest"]));
 }
 
-app.post("/admin/transfer-usdt", adminLimiter, requireAdmin, requireRecoveryReady, async (req, res) => {
+app.post("/admin/transfer-usdt", adminLimiter, requireAdmin, requireRecoveryReady, writeGate.middleware(), async (req, res) => {
   let impersonating = false;
   let from = "";
   let to = "";
@@ -962,7 +968,7 @@ app.get("/admin/transfer-status", adminLimiter, requireAdmin, (req, res) => {
   });
 });
 
-app.post("/admin/fund-usdt", adminLimiter, requireAdmin, requireRecoveryReady, async (req, res) => {
+app.post("/admin/fund-usdt", adminLimiter, requireAdmin, requireRecoveryReady, writeGate.middleware(), async (req, res) => {
   try {
     const { address, amount, gasEth = "5" } = req.body || {};
     if (!isAddress(address)) return res.status(400).json({ error: "Invalid Ethereum address" });
@@ -1024,7 +1030,7 @@ function amountRawGuard(value) {
   catch (e) { throw new Error(e.message); }
 }
 
-app.post("/admin/snapshot", adminLimiter, requireAdmin, requireRecoveryReady, async (_req, res) => {
+app.post("/admin/snapshot", adminLimiter, requireAdmin, requireRecoveryReady, writeGate.exclusiveMiddleware(), async (_req, res) => {
   try {
     const state = await rpc("anvil_dumpState", [true]);
     const tmp = `${MANUAL_SNAPSHOT_FILE}.tmp`;
