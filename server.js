@@ -208,7 +208,7 @@ app.get("/", (_req, res) => res.json({
   network: "isolated-ethereum-mainnet-fork",
   usdt: USDT,
   warning: "TEST NETWORK ONLY. Fork balances are not real or transferable USDT.",
-  endpoints: { rpc: "/rpc", health: "/health", admin: "/admin/fund-usdt", transfer: "/admin/transfer-usdt", transferStatus: "/admin/transfer-status" }
+  endpoints: { rpc: "/rpc", health: "/health", admin: "/admin/fund-usdt", transfer: "/admin/transfer-usdt", transferStatus: "/admin/transfer-status", impersonateStart: "/admin/impersonate/start", impersonateStop: "/admin/impersonate/stop", impersonateStatus: "/admin/impersonate/status" }
 }));
 
 app.get("/health", async (_req, res) => {
