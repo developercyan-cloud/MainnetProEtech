@@ -1148,17 +1148,32 @@ async function main() {
 async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
+  const shutdownStartedAt = Date.now();
+  const phase = (name, details = {}) => console.log("ANVIL_SHUTDOWN_PHASE:", JSON.stringify({
+    phase: name, elapsedMs: Date.now() - shutdownStartedAt, ...details
+  }));
   console.log(`Received ${signal}; draining RPC, archiving the final head, and persisting Anvil state...`);
 
   if (server) {
-    await new Promise(resolve => server.close(resolve));
+    phase("http_drain_started");
+    const httpServer = server;
+    const closed = new Promise(resolve => httpServer.close(() => resolve()));
+    // Node may otherwise wait on idle keep-alive sockets before invoking close's callback.
+    // Closing idle sockets is safe; active requests are still allowed to finish.
+    httpServer.closeIdleConnections?.();
+    await closed;
     server = null;
+    phase("http_drain_completed");
   }
   if (blockArchive) {
+    phase("archive_stop_started", blockArchive.getStatus());
     await blockArchive.stop();
+    phase("archive_stop_completed", blockArchive.getStatus());
     if (!recoveryBlocked) {
-      try { await blockArchive.pollOnce(); }
-      catch (e) {
+      try {
+        await blockArchive.pollOnce();
+        phase("archive_final_flush_completed", blockArchive.getStatus());
+      } catch (e) {
         console.error("BLOCK_ARCHIVE_FINAL_FLUSH_FAILED:", e.message);
         process.exitCode = 1;
       }
@@ -1166,7 +1181,10 @@ async function shutdown(signal) {
   }
   try {
     if (recoveryBlocked) throw new Error("RECOVERY_BLOCKED: refusing to archive or persist an unreconciled Anvil state");
-    const [state, latestHex] = await Promise.all([rpc("anvil_dumpState", [true]), rpc("eth_blockNumber")]);
+    phase("snapshot_dump_started");
+    const state = await rpc("anvil_dumpState", [true]);
+    phase("snapshot_dump_completed", { snapshotHexBytes: Buffer.byteLength(state || "", "utf8") });
+    const latestHex = await rpc("eth_blockNumber");
     const latestBlock = await rpc("eth_getBlockByNumber", [latestHex, false]);
     if (!latestBlock?.hash) throw new Error("Cannot verify Anvil head before state persistence");
     if (blockArchive) {
@@ -1176,7 +1194,9 @@ async function shutdown(signal) {
         throw new Error("ARCHIVE_HEAD_MISMATCH: refusing to persist a state that does not match the durable archive");
       }
     }
+    phase("rpc_snapshot_write_started", { blockNumber: Number(BigInt(latestHex)) });
     await persistAnvilRpcState(RPC_STATE_FILE, state);
+    phase("rpc_snapshot_write_completed");
     const manualTmp = `${MANUAL_SNAPSHOT_FILE}.tmp`;
     const manualFd = fs.openSync(manualTmp, "w", 0o600);
     try {
@@ -1187,9 +1207,11 @@ async function shutdown(signal) {
       fs.fsyncSync(manualFd);
     } finally { fs.closeSync(manualFd); }
     fs.renameSync(manualTmp, MANUAL_SNAPSHOT_FILE);
+    phase("manual_snapshot_write_completed", { blockNumber: Number(BigInt(latestHex)) });
     console.log(`ANVIL_STATE_PERSISTED block=${Number(BigInt(latestHex))} hash=${latestBlock.hash} file=${RPC_STATE_FILE}`);
   } catch (e) {
     console.error("ANVIL_STATE_PERSIST_FAILED:", e.message);
+    phase("persistence_failed", { error: String(e.message || e).slice(0, 300) });
     process.exitCode = 1;
   }
   if (anvil && !anvil.killed) {
