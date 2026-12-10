@@ -44,6 +44,20 @@ fs.closeSync(auditFd);
 try { fs.chmodSync(TRANSFER_LOG_FILE, 0o600); }
 catch (err) { console.error("TRANSFER_AUDIT_PERMISSION_WARNING:", err.message); }
 const transferRecords = new Map();
+const IMPERSONATION_AUDIT_FILE = path.join(DATA_DIR, "impersonation-audit.jsonl");
+const IMPERSONATION_MAX_TTL_SECONDS = 900;
+const IMPERSONATION_MAX_ACTIVE = 10;
+const impersonationSessions = new Map();
+const impersonationAuditFd = fs.openSync(IMPERSONATION_AUDIT_FILE, "a", 0o600);
+fs.closeSync(impersonationAuditFd);
+try { fs.chmodSync(IMPERSONATION_AUDIT_FILE, 0o600); }
+catch (err) { console.error("IMPERSONATION_AUDIT_PERMISSION_WARNING:", err.message); }
+
+function appendImpersonationAudit(record) {
+  const saved = { ...record, timestamp: new Date().toISOString() };
+  fs.appendFileSync(IMPERSONATION_AUDIT_FILE, JSON.stringify(saved) + "\n", { mode: 0o600 });
+}
+
 
 function loadTransferAudit() {
   if (!fs.existsSync(TRANSFER_LOG_FILE)) return;
@@ -428,6 +442,212 @@ function requireAdmin(req, res, next) {
   }
   next();
 }
+
+function normalizeImpersonationAddress(value) {
+  if (!isAddress(value)) throw httpError(400, "INVALID_ADDRESS", "address must be a valid Ethereum address.");
+  return value.toLowerCase();
+}
+
+async function stopImpersonation(address, reason = "manual") {
+  const key = address.toLowerCase();
+  const session = impersonationSessions.get(key);
+  if (!session) return { stopped: false, reason: "not_active" };
+  if (session.timer) clearTimeout(session.timer);
+  await rpc("anvil_stopImpersonatingAccount", [session.address]);
+  impersonationSessions.delete(key);
+  appendImpersonationAudit({
+    action: "stopped", address: session.address, startedAt: session.startedAt,
+    expiresAt: session.expiresAt, reason
+  });
+  return { stopped: true, address: session.address, reason };
+}
+
+async function expireImpersonation(address) {
+  try {
+    await stopImpersonation(address, "ttl_expired");
+  } catch (err) {
+    const session = impersonationSessions.get(address.toLowerCase());
+    if (session) {
+      session.timer = null;
+      session.cleanupError = String(err.message || err).slice(0, 300);
+    }
+    console.error("IMPERSONATION_AUTO_STOP_FAILED:", { address, message: err.message });
+    try {
+      appendImpersonationAudit({
+        action: "auto_stop_failed", address, error: String(err.message || err).slice(0, 300)
+      });
+    } catch (auditErr) {
+      console.error("IMPERSONATION_AUDIT_WRITE_FAILED:", auditErr.message);
+    }
+  }
+}
+
+app.post("/admin/impersonate/start", adminLimiter, requireAdmin, requireRecoveryReady, async (req, res) => {
+  let address;
+  let activated = false;
+  try {
+    address = normalizeImpersonationAddress(req.body?.address);
+    const ttlSeconds = req.body?.ttlSeconds === undefined ? 300 : Number(req.body.ttlSeconds);
+    if (!Number.isInteger(ttlSeconds) || ttlSeconds < 30 || ttlSeconds > IMPERSONATION_MAX_TTL_SECONDS) {
+      return res.status(400).json({
+        error: { code: "INVALID_TTL", message: "ttlSeconds must be an integer between 30 and 900." }
+      });
+    }
+    const key = address.toLowerCase();
+    const existing = impersonationSessions.get(key);
+    if (existing) {
+      return res.status(409).json({
+        error: { code: "ALREADY_IMPERSONATING", message: "This account already has an active impersonation session." },
+        address, expiresAt: existing.expiresAt
+      });
+    }
+    if (impersonationSessions.size >= IMPERSONATION_MAX_ACTIVE) {
+      return res.status(429).json({
+        error: { code: "IMPERSONATION_LIMIT", message: "Maximum number of active impersonation sessions reached." }
+      });
+    }
+
+    const result = await rpc("anvil_impersonateAccount", [address]);
+    activated = result === true;
+    if (!activated) {
+      return res.status(502).json({
+        error: { code: "IMPERSONATION_NOT_CONFIRMED", message: "Anvil did not confirm account impersonation." }
+      });
+    }
+    const startedAt = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
+    const timer = setTimeout(() => { void expireImpersonation(address); }, ttlSeconds * 1000);
+    timer.unref?.();
+    impersonationSessions.set(key, { address, startedAt, expiresAt, timer, cleanupError: null });
+    try {
+      appendImpersonationAudit({ action: "started", address, startedAt, expiresAt, ttlSeconds });
+    } catch (auditErr) {
+      await stopImpersonation(address, "audit_write_failed");
+      throw auditErr;
+    }
+    return res.status(200).json({
+      ok: true, active: true, address, chainId: CHAIN_ID, startedAt, expiresAt, ttlSeconds,
+      warning: "Impersonation is restricted to this isolated Anvil fork. It does not reveal or create a private key."
+    });
+  } catch (err) {
+    if (activated && address && !impersonationSessions.has(address)) {
+      try { await rpc("anvil_stopImpersonatingAccount", [address]); }
+      catch (cleanupErr) { console.error("IMPERSONATION_START_CLEANUP_FAILED:", cleanupErr.message); }
+    }
+    const status = Number.isInteger(err.httpStatus) ? err.httpStatus : 500;
+    return res.status(status).json({
+      error: { code: err.code || "IMPERSONATION_START_FAILED", message: String(err.message || "Could not start impersonation").slice(0, 300) }
+    });
+  }
+});
+
+app.post("/admin/impersonate/stop", adminLimiter, requireAdmin, async (req, res) => {
+  try {
+    const address = normalizeImpersonationAddress(req.body?.address);
+    const result = await stopImpersonation(address, "manual");
+    return res.json({ ok: true, ...result });
+  } catch (err) {
+    return res.status(502).json({
+      error: { code: "IMPERSONATION_STOP_FAILED", message: String(err.message || "Could not stop impersonation").slice(0, 300) }
+    });
+  }
+});
+
+app.get("/admin/impersonate/status", adminLimiter, requireAdmin, (_req, res) => {
+  const active = [...impersonationSessions.values()].map(session => ({
+    address: session.address, startedAt: session.startedAt,
+    expiresAt: session.expiresAt, cleanupError: session.cleanupError
+  }));
+  return res.json({
+    ok: true, chainId: CHAIN_ID, activeCount: active.length,
+    maxActive: IMPERSONATION_MAX_ACTIVE, maxTtlSeconds: IMPERSONATION_MAX_TTL_SECONDS,
+    active
+  });
+});
+
+app.post("/admin/impersonate/send-transaction", adminLimiter, requireAdmin, requireRecoveryReady, async (req, res) => {
+  try {
+    const from = normalizeImpersonationAddress(req.body?.from);
+    const to = normalizeImpersonationAddress(req.body?.to);
+    const session = impersonationSessions.get(from);
+    if (!session || Date.now() >= Date.parse(session.expiresAt)) {
+      return res.status(409).json({
+        error: { code: "ACCOUNT_NOT_IMPERSONATED", message: "Start or renew an active impersonation session for from before sending a transaction." }
+      });
+    }
+    const valueInput = req.body?.value === undefined ? "0" : String(req.body.value);
+    if (!/^(0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)|0|[1-9][0-9]*)$/.test(valueInput)) {
+      return res.status(400).json({
+        error: { code: "INVALID_VALUE", message: "value must be a non-negative decimal wei string or hex quantity." }
+      });
+    }
+    const value = BigInt(valueInput);
+    const data = req.body?.data === undefined ? "0x" : String(req.body.data);
+    if (!/^0x(?:[0-9a-fA-F]{2})*$/.test(data)) {
+      return res.status(400).json({
+        error: { code: "INVALID_DATA", message: "data must be 0x-prefixed even-length hex." }
+      });
+    }
+    const tx = { from, to, value: toBeHex(value), data };
+    if (req.body?.gas !== undefined) {
+      const gasInput = String(req.body.gas);
+      if (!/^(0x[0-9a-fA-F]+|[1-9][0-9]*)$/.test(gasInput)) {
+        return res.status(400).json({ error: { code: "INVALID_GAS", message: "gas must be a positive decimal or hex quantity." } });
+      }
+      const gas = BigInt(gasInput);
+      if (gas <= 0n || gas > 30000000n) {
+        return res.status(400).json({ error: { code: "INVALID_GAS", message: "gas must be between 1 and 30000000." } });
+      }
+      tx.gas = toBeHex(gas);
+    }
+
+    const txHash = await rpc("eth_sendTransaction", [tx]);
+    if (typeof txHash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
+      return res.status(502).json({
+        error: { code: "INVALID_TX_HASH", message: "Anvil did not return a valid transaction hash; transaction outcome requires review." }
+      });
+    }
+    let receipt = null;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      receipt = await rpc("eth_getTransactionReceipt", [txHash]);
+      if (receipt) break;
+      await sleep(250);
+    }
+    const receiptStatus = receipt?.status ? String(receipt.status).toLowerCase() : null;
+    if (receipt && receiptStatus !== "0x1" && receiptStatus !== "0x0") {
+      appendImpersonationAudit({
+        action: "transaction_receipt_unrecognized", from, to, valueWei: value.toString(), txHash,
+        receiptStatus, blockNumber: receipt.blockNumber || null
+      });
+      return res.status(502).json({
+        error: { code: "UNRECOGNIZED_RECEIPT_STATUS", message: "Anvil returned a receipt with an unrecognized status; inspect the transaction in the explorer.", txHash }
+      });
+    }
+    try {
+      appendImpersonationAudit({
+        action: "transaction_submitted", from, to, valueWei: value.toString(),
+        txHash, blockNumber: receipt?.blockNumber || null, receiptStatus
+      });
+    } catch (auditErr) {
+      console.error("IMPERSONATION_TX_AUDIT_WRITE_FAILED:", { txHash, message: auditErr.message });
+      return res.status(500).json({
+        error: { code: "TRANSACTION_CONFIRMED_AUDIT_WRITE_FAILED", message: "Transaction was submitted, but its audit record could not be saved. Do not resubmit blindly.", txHash }
+      });
+    }
+    const success = Boolean(receipt && receiptStatus === "0x1");
+    return res.status(receipt ? (success ? 200 : 422) : 202).json({
+      ok: success,
+      status: receipt ? (success ? "confirmed" : "reverted") : "pending",
+      chainId: CHAIN_ID, from, to, valueWei: value.toString(), txHash,
+      blockNumber: receipt?.blockNumber || null, receiptStatus,
+      warning: "Transaction executed only on the isolated Anvil fork. It was not signed with the account's private key and is not an Ethereum Mainnet transaction."
+    });
+  } catch (err) {
+    return res.status(500).json({
+      error: { code: "IMPERSONATED_TRANSACTION_FAILED", message: String(err.message || "Transaction failed").slice(0, 300) }
+    });
+  }
+});
 
 app.get("/admin/recovery-audit", adminLimiter, requireAdmin, async (_req, res) => {
   try {
