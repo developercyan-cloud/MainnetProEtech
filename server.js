@@ -132,7 +132,13 @@ async function rpc(method, params = []) {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    signal: AbortSignal.timeout(15000)
+    // Full Anvil state dumps can be hundreds of MiB. Give the explicitly
+    // requested recovery load enough time; keep ordinary RPC calls bounded.
+    signal: AbortSignal.timeout(
+      method === "anvil_loadState"
+        ? Math.max(60000, Number(process.env.ANVIL_LOAD_STATE_TIMEOUT_MS || 600000))
+        : 15000
+    )
   });
   if (!res.ok) throw new Error(`Anvil RPC HTTP ${res.status}`);
   const data = await res.json();
