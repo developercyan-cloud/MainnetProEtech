@@ -22,6 +22,8 @@ const DATA_DIR = process.env.DATA_DIR || "/data";
 const STATE_FILE = path.join(DATA_DIR, "anvil-state.json");
 const MANUAL_SNAPSHOT_FILE = path.join(DATA_DIR, "manual-anvil-dump.json");
 const RPC_STATE_FILE = path.join(DATA_DIR, "anvil-rpc-state.hex");
+const RECOVERY_CANDIDATE_FILE = process.env.ANVIL_RECOVERY_CANDIDATE_FILE || null;
+const ALLOW_ARCHIVE_TIP_CANDIDATE = process.env.ANVIL_RECOVERY_ALLOW_TIP_CANDIDATE === "true";
 const TRANSFER_LOG_FILE = path.join(DATA_DIR, "usdt-transfer-audit.jsonl");
 const FORK_URL = process.env.ETHEREUM_RPC_URL;
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN;
@@ -1149,7 +1151,10 @@ async function main() {
     archiveTipHash: blockArchive.lastArchivedHash,
     stateFileExists: fs.existsSync(STATE_FILE),
     rpcSnapshotExists: fs.existsSync(RPC_STATE_FILE),
-    manualSnapshotExists: fs.existsSync(MANUAL_SNAPSHOT_FILE)
+    manualSnapshotExists: fs.existsSync(MANUAL_SNAPSHOT_FILE),
+    recoveryCandidateConfigured: Boolean(RECOVERY_CANDIDATE_FILE),
+    recoveryCandidateExists: Boolean(RECOVERY_CANDIDATE_FILE && fs.existsSync(RECOVERY_CANDIDATE_FILE)),
+    recoveryCandidateEnabled: ALLOW_ARCHIVE_TIP_CANDIDATE
   };
   try {
     const state = fs.existsSync(MANUAL_SNAPSHOT_FILE)
@@ -1165,6 +1170,8 @@ async function main() {
     const restored = await restoreAnvilRpcState({
       filePath: RPC_STATE_FILE,
       legacyFilePath: MANUAL_SNAPSHOT_FILE,
+      candidateFilePath: RECOVERY_CANDIDATE_FILE,
+      allowArchiveTipCandidate: ALLOW_ARCHIVE_TIP_CANDIDATE,
       rpc,
       archive: blockArchive
     });
