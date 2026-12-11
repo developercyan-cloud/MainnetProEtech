@@ -256,3 +256,99 @@ test("preserves Anvil JSON-RPC error code and data in snapshot recovery diagnost
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+test("restores an explicitly enabled full-dump candidate only when it matches the exact archive tip", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rpc-state-"));
+  try {
+    const candidate = path.join(dir, "anvil-rpc-state.hex.tmp");
+    const archivedHash = "0x" + "c".repeat(64);
+    fs.writeFileSync(candidate, "0xfeedbeef");
+    let loaded = null;
+    const archive = {
+      lastArchivedNumber: 26560516,
+      lastArchivedHash: archivedHash
+    };
+    const rpc = async (method, params) => {
+      if (method === "anvil_loadState") { loaded = params[0]; return true; }
+      if (method === "eth_blockNumber") return "0x1954804";
+      if (method === "eth_getBlockByNumber") return { hash: archivedHash };
+      throw new Error("Unexpected RPC method " + method);
+    };
+    const result = await restoreAnvilRpcState({
+      filePath: path.join(dir, "missing.hex"),
+      candidateFilePath: candidate,
+      allowArchiveTipCandidate: true,
+      rpc,
+      archive
+    });
+    assert.equal(loaded, "0xfeedbeef");
+    assert.equal(result.restored, true);
+    assert.equal(result.recoverySafe, true);
+    assert.equal(result.stateCompleteness, "verified_full_dump_at_archive_tip");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("does not load a recovery candidate unless the operator explicitly enables it", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rpc-state-"));
+  try {
+    const candidate = path.join(dir, "anvil-rpc-state.hex.tmp");
+    fs.writeFileSync(candidate, "0xfeedbeef");
+    let loadCalled = false;
+    const rpc = async method => {
+      if (method === "anvil_loadState") { loadCalled = true; return true; }
+      throw new Error("Unexpected RPC method " + method);
+    };
+    await assert.rejects(
+      () => restoreAnvilRpcState({
+        filePath: path.join(dir, "missing.hex"),
+        candidateFilePath: candidate,
+        allowArchiveTipCandidate: false,
+        rpc,
+        archive: { lastArchivedNumber: 26560516, lastArchivedHash: "0x" + "c".repeat(64) }
+      }),
+      /ANVIL_RPC_STATE_MISSING/
+    );
+    assert.equal(loadCalled, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("keeps writes unsafe when an enabled full-dump candidate does not match archive tip", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anvil-rpc-state-"));
+  try {
+    const candidate = path.join(dir, "candidate.hex");
+    fs.writeFileSync(candidate, "0xfeedbeef");
+    const parentHash = "0x" + "b".repeat(64);
+    let loaded = null;
+    const rpc = async (method, params) => {
+      if (method === "anvil_loadState") { loaded = params[0]; return true; }
+      if (method === "eth_blockNumber") return "0x1954803";
+      if (method === "eth_getBlockByNumber") return { hash: parentHash };
+      throw new Error("Unexpected RPC method " + method);
+    };
+    await assert.rejects(
+      () => restoreAnvilRpcState({
+        filePath: path.join(dir, "missing.hex"),
+        candidateFilePath: candidate,
+        allowArchiveTipCandidate: true,
+        rpc,
+        archive: {
+          lastArchivedNumber: 26560516,
+          lastArchivedHash: "0x" + "c".repeat(64),
+          recordsByNumber: new Map([
+            [26560515, { block: { hash: parentHash } }],
+            [26560516, { block: { hash: "0x" + "c".repeat(64), parentHash } }]
+          ])
+        }
+      }),
+      /ANVIL_RECOVERY_NO_VERIFIED_SNAPSHOT.*SNAPSHOT_BEHIND_ARCHIVE_STATE_MUTATION_COVERAGE_UNKNOWN/
+    );
+    assert.equal(loaded, "0xfeedbeef");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
