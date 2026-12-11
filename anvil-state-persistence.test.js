@@ -336,7 +336,14 @@ test("keeps writes unsafe when an enabled full-dump candidate does not match arc
         candidateFilePath: candidate,
         allowArchiveTipCandidate: true,
         rpc,
-        archive: { lastArchivedNumber: 26560516, lastArchivedHash: "0x" + "c".repeat(64) }
+        archive: {
+          lastArchivedNumber: 26560516,
+          lastArchivedHash: "0x" + "c".repeat(64),
+          recordsByNumber: new Map([
+            [26560515, { block: { hash: parentHash } }],
+            [26560516, { block: { hash: "0x" + "c".repeat(64), parentHash } }]
+          ])
+        }
       }),
       /ANVIL_RECOVERY_NO_VERIFIED_SNAPSHOT.*SNAPSHOT_BEHIND_ARCHIVE_STATE_MUTATION_COVERAGE_UNKNOWN/
     );
