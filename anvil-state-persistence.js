@@ -51,7 +51,7 @@ export async function persistAnvilRpcState(filePath, state) {
   await atomicWrite(filePath, state);
 }
 
-export async function verifyLoadedSnapshot({ rpc, archive, source, snapshot }) {
+export async function verifyLoadedSnapshot({ rpc, archive, source, snapshot, allowArchiveTipCandidate = false }) {
   const activeHex = await rpc("eth_blockNumber");
   const activeNumber = Number(BigInt(activeHex));
   const activeBlock = await rpc("eth_getBlockByNumber", [activeHex, false]);
@@ -107,15 +107,24 @@ export async function verifyLoadedSnapshot({ rpc, archive, source, snapshot }) {
       `restored block does not match archived block ${archivedNumber}`
     );
   }
-  const snapshotMetadataMatches = snapshot?.blockNumber === activeNumber &&
-    snapshot?.blockHash === activeHash;
   const exactArchiveTip = activeNumber === archivedNumber &&
     activeHash === String(archive.lastArchivedHash || "").toLowerCase();
+  // An explicitly selected full Anvil dump may lack the wrapper metadata
+  // written by the normal checkpoint path (for example, an interrupted
+  // atomic rename left a complete .tmp file). It is accepted only when the
+  // restored EVM head exactly matches the append-only archive tip.
+  const snapshotMetadataMatches = (snapshot?.blockNumber === activeNumber &&
+    snapshot?.blockHash === activeHash) ||
+    (allowArchiveTipCandidate === true &&
+      snapshot?.blockNumber === null && snapshot?.blockHash === null &&
+      exactArchiveTip);
   const recoverySafe = exactArchiveTip && snapshotMetadataMatches;
   return {
     activeNumber, activeHash, archivedNumber, archivedHash: archivedBlock.hash.toLowerCase(),
     chainAncestry: activeNumber === archivedNumber ? "tip_match" : "verified",
-    stateCompleteness: recoverySafe ? "verified_shutdown_snapshot" : "unknown",
+    stateCompleteness: recoverySafe
+      ? (snapshot?.blockNumber === null ? "verified_full_dump_at_archive_tip" : "verified_shutdown_snapshot")
+      : "unknown",
     recoverySafe,
     recoveryReason: recoverySafe ? null :
       "SNAPSHOT_NOT_PROVEN_AT_ARCHIVE_TIP_WITH_SHUTDOWN_METADATA"
@@ -130,9 +139,16 @@ export async function verifyLoadedSnapshot({ rpc, archive, source, snapshot }) {
  * restored last on total failure so startup never leaves an unverified manual
  * snapshot active.
  */
-export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, archive }) {
+export async function restoreAnvilRpcState({
+  filePath, legacyFilePath, candidateFilePath, allowArchiveTipCandidate = false, rpc, archive
+}) {
   const rpcSnapshot = readSnapshot(filePath, false);
   const legacySnapshot = readSnapshot(legacyFilePath, true);
+  // Candidate files are never loaded unless the operator explicitly enables
+  // this recovery path. The file is read-only; no existing snapshot is changed.
+  const candidateSnapshot = allowArchiveTipCandidate === true
+    ? readSnapshot(candidateFilePath, false)
+    : null;
   const hasArchive = archive?.lastArchivedNumber !== null &&
     archive?.lastArchivedNumber !== undefined;
 
@@ -141,13 +157,14 @@ export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, arch
     legacySnapshot?.blockHash === String(archive.lastArchivedHash || "").toLowerCase();
 
   const candidates = [];
-  const add = (snapshot, source) => {
+  const add = (snapshot, source, allowTipCandidate = false) => {
     if (snapshot && !candidates.some(candidate => candidate.source === source)) {
-      candidates.push({ snapshot, source });
+      candidates.push({ snapshot, source, allowArchiveTipCandidate: allowTipCandidate });
     }
   };
 
   if (hasArchive) {
+    if (candidateSnapshot) add(candidateSnapshot, candidateFilePath, true);
     if (legacyMatchesArchive) add(legacySnapshot, legacyFilePath);
     // Legacy dumps predate metadata. Test their actual restored block hash
     // instead of assuming they are stale or trusting their savedAt timestamp.
@@ -182,7 +199,8 @@ export async function restoreAnvilRpcState({ filePath, legacyFilePath, rpc, arch
       }
       const verified = await verifyLoadedSnapshot({
         rpc, archive: hasArchive ? archive : null, source: candidate.source,
-        snapshot: candidate.snapshot
+        snapshot: candidate.snapshot,
+        allowArchiveTipCandidate: candidate.allowArchiveTipCandidate
       });
       if (verified.recoverySafe === true || !hasArchive) {
         return { restored: true, source: candidate.source, ...verified };
