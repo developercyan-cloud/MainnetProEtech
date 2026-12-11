@@ -13,12 +13,20 @@ import { buildAnvilArgs } from "./anvil-start.js";
 import { createRecoveryWriteGuard } from "./recovery-write-guard.js";
 import { createWriteGate } from "./write-gate.js";
 import { auditArchiveForRecovery } from "./archive-recovery-audit.js";
+import { resolveStateGeneration } from "./state-generation.js";
 
 const PORT = Number(process.env.PORT || 3000);
 const ANVIL_HOST = process.env.ANVIL_HOST || "127.0.0.1";
 const ANVIL_PORT = Number(process.env.ANVIL_PORT || 8545);
 const CHAIN_ID = Number(process.env.CHAIN_ID || 1);
-const DATA_DIR = process.env.DATA_DIR || "/data";
+const DATA_ROOT = process.env.DATA_DIR || "/data";
+const stateGeneration = resolveStateGeneration({
+  dataRoot: DATA_ROOT,
+  generation: process.env.STATE_GENERATION || "",
+  forkBlockNumber: process.env.ANVIL_FORK_BLOCK_NUMBER ?? null
+});
+const DATA_DIR = stateGeneration.dataDir;
+const FORK_BASELINE_BLOCK = stateGeneration.forkBlockNumber;
 const STATE_FILE = path.join(DATA_DIR, "anvil-state.json");
 const MANUAL_SNAPSHOT_FILE = path.join(DATA_DIR, "manual-anvil-dump.json");
 const RPC_STATE_FILE = path.join(DATA_DIR, "anvil-rpc-state.hex");
@@ -38,6 +46,12 @@ if (!ADMIN_TOKEN || ADMIN_TOKEN.length < 32) {
   process.exit(1);
 }
 fs.mkdirSync(DATA_DIR, { recursive: true });
+console.log("ANVIL_STATE_GENERATION:", JSON.stringify({
+  generation: stateGeneration.generation || "legacy",
+  dataDir: DATA_DIR,
+  configuredForkBaseline: FORK_BASELINE_BLOCK,
+  chainId: CHAIN_ID
+}));
 // Ensure the persistent audit file exists on every startup without truncating it.
 // Keep existing records intact; use restrictive permissions for transfer metadata.
 const auditFd = fs.openSync(TRANSFER_LOG_FILE, "a", 0o600);
@@ -212,6 +226,8 @@ function validRpcPayload(body) {
 app.get("/", (_req, res) => res.json({
   service: "ProEshop Anvil Virtual Ethereum",
   chainId: CHAIN_ID,
+  stateGeneration: stateGeneration.generation || "legacy",
+  stateDirectory: DATA_DIR,
   network: "isolated-ethereum-mainnet-fork",
   usdt: USDT,
   warning: "TEST NETWORK ONLY. Fork balances are not real or transferable USDT.",
@@ -231,6 +247,9 @@ app.get("/health", async (_req, res) => {
       chainId: Number.parseInt(chainId, 16),
       blockNumber: Number.parseInt(blockNumber, 16),
       stateFileConfigured: STATE_FILE,
+      stateGeneration: stateGeneration.generation || "legacy",
+      stateDirectory: DATA_DIR,
+      forkBaselineConfigured: FORK_BASELINE_BLOCK,
       forkConfigured: Boolean(FORK_URL),
       blockArchive: blockArchive?.getStatus() || { ready: false }
     });
@@ -1138,12 +1157,17 @@ async function main() {
   // First start Anvil at the archive's original upstream baseline, then expose
   // the RPC gateway so operators can inspect recovery data without data loss.
   blockArchive = new BlockArchive({ dataDir: DATA_DIR, rpc, pollMs: Number(process.env.BLOCK_ARCHIVE_POLL_MS || 1000) });
-  startAnvil(blockArchive.baselineNumber);
+  // A new isolated generation has no prior archive; pin its first fork to the
+  // configured baseline. Existing generations always retain their archived baseline.
+  startAnvil(blockArchive.baselineNumber ?? FORK_BASELINE_BLOCK);
   await waitForAnvil();
 
   const diagnostics = {
     anvilClientVersion: await rpc("web3_clientVersion"),
     chainId: Number.parseInt(await rpc("eth_chainId"), 16),
+    stateGeneration: stateGeneration.generation || "legacy",
+    stateDirectory: DATA_DIR,
+    configuredForkBaseline: FORK_BASELINE_BLOCK,
     forkBaseline: blockArchive.baselineNumber,
     archiveTip: blockArchive.lastArchivedNumber,
     archiveTipHash: blockArchive.lastArchivedHash,
@@ -1210,7 +1234,7 @@ async function main() {
   if (!recoveryBlocked) blockArchive.start();
   server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`RPC gateway listening on ${PORT}; Anvil is private on ${ANVIL_HOST}:${ANVIL_PORT}`);
-    console.log(`Chain ID ${CHAIN_ID}; state file ${STATE_FILE}`);
+    console.log(`Chain ID ${CHAIN_ID}; generation ${stateGeneration.generation || "legacy"}; state directory ${DATA_DIR}; state file ${STATE_FILE}`);
   });
 }
 async function shutdown(signal) {
