@@ -1144,6 +1144,19 @@ async function main() {
   // First start Anvil at the archive's original upstream baseline, then expose
   // the RPC gateway so operators can inspect recovery data without data loss.
   blockArchive = new BlockArchive({ dataDir: DATA_DIR, rpc, pollMs: Number(process.env.BLOCK_ARCHIVE_POLL_MS || 1000) });
+  // Explicit one-time rollback for the known-good staging snapshot. The
+  // archive implementation preserves the full pre-rollback JSONL backup and
+  // writes a persistent marker so later redeploys do not repeat the rollback.
+  const rollbackTargetRaw = process.env.ANVIL_RECOVERY_ROLLBACK_ARCHIVE_TO;
+  if (rollbackTargetRaw) {
+    const rollbackTarget = Number(rollbackTargetRaw);
+    const rollbackHash = process.env.ANVIL_RECOVERY_ROLLBACK_ARCHIVE_HASH || "";
+    const rollback = blockArchive.rollbackTipOnce({
+      targetNumber: rollbackTarget,
+      expectedHash: rollbackHash
+    });
+    console.warn("ANVIL_RECOVERY_ARCHIVE_ROLLBACK:", JSON.stringify(rollback));
+  }
   startAnvil(blockArchive.baselineNumber);
   await waitForAnvil();
 
