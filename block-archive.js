@@ -123,6 +123,86 @@ export class BlockArchive {
     }
   }
 
+  /**
+   * One-time, operator-authorized staging rollback of the active archive tip.
+   * The complete original JSONL is retained as a backup before the active
+   * archive is atomically rewritten. A marker makes the operation idempotent
+   * across later restarts, so newer blocks are never repeatedly discarded.
+   */
+  rollbackTipOnce({ targetNumber, expectedHash }) {
+    if (!Number.isSafeInteger(targetNumber) || targetNumber < 0 ||
+        !/^0x[0-9a-f]{64}$/i.test(expectedHash || "")) {
+      throw new Error("ARCHIVE_ROLLBACK_INVALID_TARGET");
+    }
+    const markerFile = path.join(this.file + ".rollback-" + targetNumber + ".applied");
+    if (fs.existsSync(markerFile)) {
+      console.log("BLOCK_ARCHIVE_ROLLBACK_ALREADY_APPLIED:", JSON.stringify({ targetNumber }));
+      return { applied: false, alreadyApplied: true };
+    }
+    if (this.lastArchivedNumber === targetNumber) {
+      const current = this.recordsByNumber.get(targetNumber)?.block?.hash?.toLowerCase();
+      if (current !== expectedHash.toLowerCase()) {
+        throw new Error("ARCHIVE_ROLLBACK_TARGET_HASH_MISMATCH");
+      }
+      fs.writeFileSync(markerFile, JSON.stringify({ targetNumber, expectedHash, alreadyAtTarget: true }) + "\n", { flag: "wx", mode: 0o600 });
+      return { applied: false, alreadyAtTarget: true };
+    }
+    if (this.lastArchivedNumber === null || this.lastArchivedNumber < targetNumber) {
+      throw new Error("ARCHIVE_ROLLBACK_TARGET_ABOVE_ARCHIVE_TIP");
+    }
+    const target = this.recordsByNumber.get(targetNumber);
+    if (!target || String(target.block.hash || "").toLowerCase() !== expectedHash.toLowerCase()) {
+      throw new Error("ARCHIVE_ROLLBACK_TARGET_HASH_MISMATCH");
+    }
+    for (let number = this.baselineNumber; number <= targetNumber; number++) {
+      if (!this.recordsByNumber.has(number)) {
+        throw new Error(`ARCHIVE_ROLLBACK_ARCHIVE_GAP:${number}`);
+      }
+    }
+
+    const raw = fs.readFileSync(this.file, "utf8");
+    const retained = [];
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      const record = JSON.parse(line);
+      const number = Number(BigInt(record.block.number));
+      if (number <= targetNumber) retained.push(JSON.stringify(record));
+    }
+    if (retained.length !== targetNumber - this.baselineNumber + 1) {
+      throw new Error("ARCHIVE_ROLLBACK_RECORD_COUNT_MISMATCH");
+    }
+
+    const backupFile = this.file + ".pre-rollback-" + targetNumber + ".bak";
+    fs.copyFileSync(this.file, backupFile, fs.constants.COPYFILE_EXCL);
+    const backupFd = fs.openSync(backupFile, "r");
+    try { fs.fsyncSync(backupFd); } finally { fs.closeSync(backupFd); }
+
+    const tempFile = this.file + ".rollback.tmp";
+    const fd = fs.openSync(tempFile, "w", 0o600);
+    try {
+      fs.writeFileSync(fd, retained.join("\n") + "\n");
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+    fs.renameSync(tempFile, this.file);
+
+    this.recordsByNumber.clear();
+    this.recordsByHash.clear();
+    this.transactions.clear();
+    this.receipts.clear();
+    this.lastArchivedNumber = null;
+    this.lastArchivedHash = null;
+    this.load();
+    fs.writeFileSync(markerFile, JSON.stringify({
+      targetNumber, expectedHash, backupFile: path.basename(backupFile),
+      appliedAt: new Date().toISOString()
+    }) + "\n", { flag: "wx", mode: 0o600 });
+    console.warn("BLOCK_ARCHIVE_ROLLBACK_APPLIED:", JSON.stringify({
+      targetNumber, targetHash: expectedHash.toLowerCase(),
+      backupFile, archive: this.getStatus()
+    }));
+    return { applied: true, backupFile };
+  }
+
   async saveBlock(number) {
     const block = await this.rpc("eth_getBlockByNumber", ["0x" + number.toString(16), true]);
     if (!block || !Array.isArray(block.transactions)) throw new Error(`Block ${number} unavailable or incomplete`);
