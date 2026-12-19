@@ -13,6 +13,7 @@ import { buildAnvilArgs } from "./anvil-start.js";
 import { createRecoveryWriteGuard } from "./recovery-write-guard.js";
 import { createWriteGate } from "./write-gate.js";
 import { auditArchiveForRecovery } from "./archive-recovery-audit.js";
+import { getAnvilRpcTimeoutMs } from "./anvil-rpc-timeouts.js";
 
 const PORT = Number(process.env.PORT || 3000);
 const ANVIL_HOST = process.env.ANVIL_HOST || "127.0.0.1";
@@ -132,13 +133,10 @@ async function rpc(method, params = []) {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    // Full Anvil state dumps can be hundreds of MiB. Give the explicitly
-    // requested recovery load enough time; keep ordinary RPC calls bounded.
-    signal: AbortSignal.timeout(
-      method === "anvil_loadState"
-        ? Math.max(60000, Number(process.env.ANVIL_LOAD_STATE_TIMEOUT_MS || 600000))
-        : 15000
-    )
+    // Full Anvil state dumps and loads can be hundreds of MiB. Keep normal
+    // RPC calls bounded, but allow snapshot I/O enough time to finish before
+    // the shutdown handler is interrupted and leaves a stale .tmp candidate.
+    signal: AbortSignal.timeout(getAnvilRpcTimeoutMs(method, process.env))
   });
   if (!res.ok) throw new Error(`Anvil RPC HTTP ${res.status}`);
   const data = await res.json();
